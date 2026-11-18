@@ -1700,6 +1700,9 @@ struct Pen {
     /// 0 left, 1 right (`CGMouseButton`).
     button: u32,
     start: CGPoint,
+    /// Where the pen is now, from its latest drag. The polled cursor position stands still
+    /// while the tap keeps the drag from the session, so the stroke follows this.
+    at: CGPoint,
     /// Moved past `PEN_INK_START_PT`: a stroke, not a click.
     moved: bool,
     click_state: i64,
@@ -1784,6 +1787,7 @@ fn pen_step(
             *pen = can_ink().then_some(Pen {
                 button,
                 start: loc,
+                at: loc,
                 moved: false,
                 click_state,
             });
@@ -1795,6 +1799,7 @@ fn pen_step(
         }
         Phase::Dragged => match pen.as_mut() {
             Some(p) => {
+                p.at = loc;
                 p.moved |= (loc.x - p.start.x).hypot(loc.y - p.start.y) >= PEN_INK_START_PT;
                 PenStep::Swallow
             }
@@ -1950,6 +1955,10 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         let Some(loc) = current_mouse_location() else {
             continue;
         };
+        let tap_pen = *PEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loc = tap_pen.map_or(loc, |pen| pen.at);
         *telemetry
             .pointer_screen
             .lock()
@@ -1971,9 +1980,6 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         } else if !pen_was_down && !telemetry.on_scrawl_window(loc.x, loc.y) {
             pen_press = Some((loc.x, loc.y));
         }
-        let tap_pen = *PEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pen_start = pen_stroke_start(tap_pen, pen_press, (loc.x, loc.y), prev_shift_ink);
 
         let pure_shift = shift && !cmd && !ctrl && !alt && !await_shift_release;
@@ -1986,13 +1992,19 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         {
             track_shift_ink(&telemetry, start, true, false);
         }
+        let points = telemetry
+            .live_ink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |stroke| stroke.pts.len() / 3);
         // Hold Shift (or a mouse button) + move cursor inside the capture target = draw a
         // persistent stroke.
         track_shift_ink(&telemetry, (loc.x, loc.y), ink, prev_shift_ink);
 
         if ink != prev_shift_ink {
             scrawl_log(format!(
-                "ink {} buttons={buttons:?} shift={pure_shift} inside={}",
+                "ink {} points={points} buttons={buttons:?} shift={pure_shift} inside={}",
                 if ink { "on" } else { "off" },
                 telemetry.contains_screen_point(loc.x, loc.y)
             ));
@@ -2251,6 +2263,14 @@ mod tests {
                 assert_eq!(pen_step(&mut pen, kind, p, 1, || true), PenStep::Swallow);
             }
             assert!(pen.is_none());
+            // The pen follows its drags: the polled cursor stands still while they're swallowed.
+            pen_step(&mut pen, down, at(10.0, 10.0), 1, || true);
+            pen_step(&mut pen, drag, at(70.0, 44.0), 1, || true);
+            assert_eq!(
+                pen.map(|p| (p.start, p.at, p.moved)),
+                Some((at(10.0, 10.0), at(70.0, 44.0), true))
+            );
+            pen_step(&mut pen, up, at(70.0, 44.0), 1, || true);
             // A still click (or the second of a double click) is replayed where it went down.
             pen_step(&mut pen, down, at(5.0, 5.0), 2, || true);
             pen_step(&mut pen, drag, at(6.0, 5.0), 2, || true);
@@ -2290,6 +2310,7 @@ mod tests {
             PenStep::SwallowAndReplay(Pen {
                 button: 0,
                 start: at(1.0, 1.0),
+                at: at(1.0, 1.0),
                 moved: false,
                 click_state: 1
             })
@@ -2303,6 +2324,7 @@ mod tests {
         let pen = |moved| Pen {
             button: 0,
             start: CGPoint { x: 10.0, y: 20.0 },
+            at: CGPoint { x: 90.0, y: 60.0 },
             moved,
             click_state: 1,
         };
