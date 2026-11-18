@@ -1741,6 +1741,9 @@ fn pen_event(telemetry: &SharedCaptureTelemetry, event_type: u32, event: EventRe
             && !modified
             && !telemetry.on_scrawl_window(loc.x, loc.y)
     });
+    if step != PenStep::Pass && !matches!(pen_phase(event_type), Some((_, Phase::Dragged))) {
+        scrawl_log(format!("pen: type={event_type} -> {step:?}"));
+    }
     match step {
         PenStep::Pass => event,
         PenStep::Swallow => ptr::null_mut(),
@@ -1968,17 +1971,18 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         } else if !pen_was_down && !telemetry.on_scrawl_window(loc.x, loc.y) {
             pen_press = Some((loc.x, loc.y));
         }
-        let pen_ink = pen_press.is_some_and(|(x0, y0)| {
-            prev_shift_ink || (loc.x - x0).hypot(loc.y - y0) >= PEN_INK_START_PT
-        });
+        let tap_pen = *PEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pen_start = pen_stroke_start(tap_pen, pen_press, (loc.x, loc.y), prev_shift_ink);
 
         let pure_shift = shift && !cmd && !ctrl && !alt && !await_shift_release;
-        let ink = pure_shift || pen_ink;
+        let ink = pure_shift || pen_start.is_some();
         // A drag's ink starts where the button went down, not where it passed the threshold.
         if ink
             && !prev_shift_ink
             && !pure_shift
-            && let Some(start) = pen_press
+            && let Some(start) = pen_start
         {
             track_shift_ink(&telemetry, start, true, false);
         }
@@ -1986,7 +1990,30 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         // persistent stroke.
         track_shift_ink(&telemetry, (loc.x, loc.y), ink, prev_shift_ink);
 
+        if ink != prev_shift_ink {
+            scrawl_log(format!(
+                "ink {} buttons={buttons:?} shift={pure_shift} inside={}",
+                if ink { "on" } else { "off" },
+                telemetry.contains_screen_point(loc.x, loc.y)
+            ));
+        }
         prev_shift_ink = ink;
+    }
+}
+
+/// Where the pen's stroke began, while it is inking. A press the key tap keeps from the app
+/// below never shows in the polled button state, so the tap's own pen (`tap_pen`) says when it
+/// is down and has moved. Without the tap (Accessibility off) the press reaches the app, and the
+/// polled press (`polled`) inks once it moves `PEN_INK_START_PT`, or at once if already `inking`.
+fn pen_stroke_start(
+    tap_pen: Option<Pen>,
+    polled: Option<(f64, f64)>,
+    (x, y): (f64, f64),
+    inking: bool,
+) -> Option<(f64, f64)> {
+    match tap_pen {
+        Some(pen) => pen.moved.then_some((pen.start.x, pen.start.y)),
+        None => polled.filter(|&(x0, y0)| inking || (x - x0).hypot(y - y0) >= PEN_INK_START_PT),
     }
 }
 
@@ -2267,6 +2294,41 @@ mod tests {
                 click_state: 1
             })
         );
+    }
+
+    /// 2026-11-17: a press the tap swallowed never showed in the polled button state, so a held
+    /// drag left no ink at all.
+    #[test]
+    fn a_pen_the_tap_holds_inks_without_the_polled_buttons() {
+        let pen = |moved| Pen {
+            button: 0,
+            start: CGPoint { x: 10.0, y: 20.0 },
+            moved,
+            click_state: 1,
+        };
+        // The tap's pen, with no polled press: ink once it has moved, from where it went down.
+        assert_eq!(
+            pen_stroke_start(Some(pen(false)), None, (10.0, 20.0), false),
+            None
+        );
+        assert_eq!(
+            pen_stroke_start(Some(pen(true)), None, (90.0, 60.0), false),
+            Some((10.0, 20.0))
+        );
+        // No tap pen (Accessibility off): the polled press inks after the threshold, then stays on.
+        assert_eq!(
+            pen_stroke_start(None, Some((5.0, 5.0)), (6.0, 5.0), false),
+            None
+        );
+        assert_eq!(
+            pen_stroke_start(None, Some((5.0, 5.0)), (9.0, 5.0), false),
+            Some((5.0, 5.0))
+        );
+        assert_eq!(
+            pen_stroke_start(None, Some((5.0, 5.0)), (5.0, 5.0), true),
+            Some((5.0, 5.0))
+        );
+        assert_eq!(pen_stroke_start(None, None, (5.0, 5.0), true), None);
     }
 
     #[test]
