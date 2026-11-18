@@ -30,7 +30,8 @@ pub const MAX_CAPTURE_SCALE: f64 = 2.0;
 /// Where a session's clicks and keys come from, for the log.
 pub(super) const MOUSE_SOURCE: &str = "the mouse monitor";
 pub(super) const KEY_SOURCE: &str = "the key tap";
-pub(super) const NO_KEY_SOURCE: &str = "nowhere (Accessibility off; the record shortcut still works)";
+pub(super) const NO_KEY_SOURCE: &str =
+    "nowhere (Accessibility off; the record shortcut still works)";
 
 /// `~/Library/Logs/Scrawl`.
 pub fn log_dir() -> Option<PathBuf> {
@@ -75,6 +76,10 @@ const EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const EVENT_LEFT_MOUSE_UP: u32 = 2;
 const EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const EVENT_RIGHT_MOUSE_UP: u32 = 4;
+const EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+/// `kCGEventSourceUserData`: marks the right click Scrawl replays so its own tap lets it through.
+const EVENT_SOURCE_USER_DATA: u32 = 42;
+const REPLAYED_RIGHT_CLICK_TAG: i64 = 0x5C4A_17;
 const EVENT_KEY_DOWN: u32 = 10;
 const EVENT_SCROLL_WHEEL: u32 = 22;
 const EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = u32::MAX - 1;
@@ -173,7 +178,7 @@ unsafe extern "C" {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CGPoint {
     x: f64,
     y: f64,
@@ -218,6 +223,7 @@ unsafe extern "C" {
     fn CGEventGetType(event: EventRef) -> u32;
     fn CGEventGetLocation(event: EventRef) -> CGPoint;
     fn CGEventGetIntegerValueField(event: EventRef, field: u32) -> i64;
+    fn CGEventSetIntegerValueField(event: EventRef, field: u32, value: i64);
     fn CGMainDisplayID() -> u32;
     fn CGDisplayPixelsWide(display: u32) -> usize;
     fn CGDisplayPixelsHigh(display: u32) -> usize;
@@ -1352,7 +1358,6 @@ fn sck_lists_windows(ids: &[u32]) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-
 /// Keeps the key event tap in step with Accessibility, which macOS reports live: makes the tap
 /// once it's on (no relaunch), stops it if it's turned off (an active tap whose grant is gone can
 /// hold up input), and re-enables it if macOS turned it off. Returns whether it is delivering.
@@ -1476,8 +1481,8 @@ fn mouse_event(
     }
     let event_type = unsafe { CGEventGetType(event) };
     let flags = unsafe { CGEventGetFlags(event) };
-    let pure_shift = (flags & FLAG_SHIFT) != 0
-        && (flags & (FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE)) == 0;
+    let pure_shift =
+        (flags & FLAG_SHIFT) != 0 && (flags & (FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE)) == 0;
     let t_ms = telemetry.elapsed_ms();
     let loc = unsafe { CGEventGetLocation(event) };
     match event_type {
@@ -1546,7 +1551,10 @@ fn spawn_key_tap(telemetry: Arc<SharedCaptureTelemetry>) {
     let spawned = thread::Builder::new()
         .name("scrawl-key-tap".into())
         .spawn(move || {
-            let mask = 1_u64 << EVENT_KEY_DOWN;
+            let mask = (1_u64 << EVENT_KEY_DOWN)
+                | (1 << EVENT_RIGHT_MOUSE_DOWN)
+                | (1 << EVENT_RIGHT_MOUSE_UP)
+                | (1 << EVENT_RIGHT_MOUSE_DRAGGED);
             let user_info = Arc::into_raw(Arc::clone(&telemetry))
                 .cast_mut()
                 .cast::<c_void>();
@@ -1614,6 +1622,12 @@ unsafe extern "C" fn key_tap_callback(
         }
         return event;
     }
+    if matches!(
+        event_type,
+        EVENT_RIGHT_MOUSE_DOWN | EVENT_RIGHT_MOUSE_UP | EVENT_RIGHT_MOUSE_DRAGGED
+    ) {
+        return right_pen_event(telemetry, event_type, event);
+    }
     if event_type != EVENT_KEY_DOWN {
         return event;
     }
@@ -1670,6 +1684,100 @@ unsafe extern "C" fn key_tap_callback(
         }
     }
     event
+}
+
+/// The right button is the pen while recording: its press, drags and release are kept from the
+/// app below (no selecting, no dragging, no menu), and the HID poller inks from the button's
+/// state. A right click that doesn't move is replayed once let go, so menus still open. Presses
+/// on Scrawl's own windows, and ⌘⌃⌥ presses, pass through. Holds where the pen went down and
+/// whether it has moved past `PEN_INK_START_PT`.
+static RIGHT_PEN: Mutex<Option<(CGPoint, bool)>> = Mutex::new(None);
+
+fn right_pen_event(
+    telemetry: &SharedCaptureTelemetry,
+    event_type: u32,
+    event: EventRef,
+) -> EventRef {
+    if unsafe { CGEventGetIntegerValueField(event, EVENT_SOURCE_USER_DATA) }
+        == REPLAYED_RIGHT_CLICK_TAG
+    {
+        return event;
+    }
+    let loc = unsafe { CGEventGetLocation(event) };
+    let flags = unsafe { CGEventGetFlags(event) };
+    let chord = flags & (FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE) != 0;
+    let mut pen = RIGHT_PEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let step = right_pen_step(&mut pen, event_type, loc, || {
+        telemetry.active.load(Ordering::Acquire)
+            && !chord
+            && !telemetry.on_scrawl_window(loc.x, loc.y)
+    });
+    match step {
+        PenStep::Pass => event,
+        PenStep::Swallow => ptr::null_mut(),
+        PenStep::SwallowAndReplay(at) => {
+            let _ = thread::Builder::new()
+                .name("scrawl-right-click".into())
+                .spawn(move || replay_right_click(at));
+            ptr::null_mut()
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PenStep {
+    Pass,
+    Swallow,
+    SwallowAndReplay(CGPoint),
+}
+
+/// What to do with one right-button event, given the pen's state. `can_ink` is asked on a press
+/// only: recording, no ⌘⌃⌥, not on Scrawl's own windows.
+fn right_pen_step(
+    pen: &mut Option<(CGPoint, bool)>,
+    event_type: u32,
+    loc: CGPoint,
+    can_ink: impl FnOnce() -> bool,
+) -> PenStep {
+    match event_type {
+        EVENT_RIGHT_MOUSE_DOWN => {
+            *pen = can_ink().then_some((loc, false));
+            if pen.is_some() {
+                PenStep::Swallow
+            } else {
+                PenStep::Pass
+            }
+        }
+        EVENT_RIGHT_MOUSE_DRAGGED => match pen.as_mut() {
+            Some((start, moved)) => {
+                *moved |= (loc.x - start.x).hypot(loc.y - start.y) >= PEN_INK_START_PT;
+                PenStep::Swallow
+            }
+            None => PenStep::Pass,
+        },
+        _ => match pen.take() {
+            Some((start, false)) => PenStep::SwallowAndReplay(start),
+            Some(_) => PenStep::Swallow,
+            None => PenStep::Pass,
+        },
+    }
+}
+
+/// Posts a right click at `pt`, tagged so `right_pen_event` lets it through.
+fn replay_right_click(pt: CGPoint) {
+    for (kind, pause) in [(EVENT_RIGHT_MOUSE_DOWN, 14), (EVENT_RIGHT_MOUSE_UP, 0)] {
+        unsafe {
+            let ev = CGEventCreateMouseEvent(ptr::null(), kind, pt, 1);
+            if !ev.is_null() {
+                CGEventSetIntegerValueField(ev, EVENT_SOURCE_USER_DATA, REPLAYED_RIGHT_CLICK_TAG);
+                CGEventPost(0, ev);
+                CFRelease(ev.cast());
+            }
+        }
+        thread::sleep(Duration::from_millis(pause));
+    }
 }
 
 fn current_mouse_location() -> Option<CGPoint> {
@@ -1740,12 +1848,13 @@ pub fn post_synthetic_click(screen_x: f64, screen_y: f64) {
 /// 120 Hz poller of modifier flags and mouse buttons, neither of which needs a permission, so
 /// Shift-laser (`⇧` + move) and Shift-drag ink (`⇧` + drag) work across all apps (including
 /// Karabiner's virtual HID). Every 500 ms it also keeps the key tap in step with Accessibility.
-/// Key codes are never polled: reading them is Input Monitoring's. A plain left-drag (no ⌘⌃⌥)
-/// inks too, once it moves `LEFT_INK_START_PT` from where it went down.
+/// Key codes are never polled: reading them is Input Monitoring's. A plain right-drag (no ⌘⌃⌥)
+/// inks too, once it moves `PEN_INK_START_PT` from where it went down; the key tap keeps that
+/// drag from the app below (`right_pen_event`).
 fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
     let mut prev_shift_ink = false;
     let mut await_shift_release = false;
-    let mut left_press: Option<(f64, f64)> = None;
+    let mut pen_press: Option<(f64, f64)> = None;
     let mut prev_mod_mask = 0_u8;
     let mut prev_buttons = [false; 2];
     let mut last_tap_check: Option<Instant> = None;
@@ -1784,7 +1893,7 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         };
         if !telemetry.active.load(Ordering::Acquire) {
             prev_shift_ink = false;
-            left_press = None;
+            pen_press = None;
             prev_buttons = buttons;
             continue;
         }
@@ -1797,7 +1906,7 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = [loc.x as f32, loc.y as f32];
 
-        let left_was_down = prev_buttons[0];
+        let pen_was_down = prev_buttons[1];
         poll_clicks(
             &telemetry,
             &mut prev_buttons,
@@ -1807,25 +1916,27 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
             |x, y| telemetry.on_scrawl_window(x, y),
         );
 
-        // A plain left press (not on Scrawl's own windows) can ink; a still click never does.
-        if !buttons[0] || cmd || ctrl || alt {
-            left_press = None;
-        } else if !left_was_down && !telemetry.on_scrawl_window(loc.x, loc.y) {
-            left_press = Some((loc.x, loc.y));
+        // A plain right press (not on Scrawl's own windows) can ink; a still click never does.
+        if !buttons[1] || cmd || ctrl || alt {
+            pen_press = None;
+        } else if !pen_was_down && !telemetry.on_scrawl_window(loc.x, loc.y) {
+            pen_press = Some((loc.x, loc.y));
         }
-        let left_ink = left_press.is_some_and(|(x0, y0)| {
-            prev_shift_ink || (loc.x - x0).hypot(loc.y - y0) >= LEFT_INK_START_PT
+        let pen_ink = pen_press.is_some_and(|(x0, y0)| {
+            prev_shift_ink || (loc.x - x0).hypot(loc.y - y0) >= PEN_INK_START_PT
         });
 
         let pure_shift = shift && !cmd && !ctrl && !alt && !await_shift_release;
-        let ink = pure_shift || left_ink;
-        // A left-drag's ink starts where the button went down, not where it passed the threshold.
-        if ink && !prev_shift_ink && !pure_shift
-            && let Some(start) = left_press
+        let ink = pure_shift || pen_ink;
+        // A right-drag's ink starts where the button went down, not where it passed the threshold.
+        if ink
+            && !prev_shift_ink
+            && !pure_shift
+            && let Some(start) = pen_press
         {
             track_shift_ink(&telemetry, start, true, false);
         }
-        // Hold Shift (or the left button) + move cursor inside the capture target = draw a
+        // Hold Shift (or the right button) + move cursor inside the capture target = draw a
         // persistent stroke.
         track_shift_ink(&telemetry, (loc.x, loc.y), ink, prev_shift_ink);
 
@@ -1833,8 +1944,8 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
     }
 }
 
-/// How far (points) a plain left press moves before it inks, so clicks leave no dot.
-const LEFT_INK_START_PT: f64 = 3.0;
+/// How far (points) a plain right press moves before it inks, so clicks leave no dot.
+const PEN_INK_START_PT: f64 = 3.0;
 
 /// The key of a logged shortcut as the user's keyboard layout labels it (Dvorak's ⌘B, not the
 /// QWERTY ⌘N at the same position).
@@ -1943,7 +2054,10 @@ mod tests {
         let event = event.expect("an NSEvent");
         let back: *mut OpaqueCgEvent = unsafe { msg_send![&*event, CGEvent] };
         assert!(!back.is_null());
-        assert_eq!(unsafe { CGEventGetType(back.cast()) }, EVENT_LEFT_MOUSE_DOWN);
+        assert_eq!(
+            unsafe { CGEventGetType(back.cast()) },
+            EVENT_LEFT_MOUSE_DOWN
+        );
 
         let (sender, _receiver) = flume::unbounded();
         let telemetry = SharedCaptureTelemetry::new(sender);
@@ -1966,7 +2080,11 @@ mod tests {
             matches!(events[..], [InteractionEvent::Click { x, y, .. }] if (x - 0.1).abs() < 1e-3 && (y - 0.2).abs() < 1e-3),
             "{events:?}"
         );
-        assert_eq!(MOUSE_MONITOR_MASK & (1 << EVENT_KEY_DOWN), 0, "keys need Accessibility");
+        assert_eq!(
+            MOUSE_MONITOR_MASK & (1 << EVENT_KEY_DOWN),
+            0,
+            "keys need Accessibility"
+        );
     }
 
     /// A left click from the mouse monitor: down at `from` with `flags`, up at `to` with `up_flags`.
@@ -2037,6 +2155,80 @@ mod tests {
     /// The helper's windows (the SwiftUI capsule's Finish, Settings, onboarding) reach the mouse
     /// monitor like another app's: 87 captures ended "clicked text “Finish”", with a keyframe and
     /// a ripple for it. Presses, ⇧-presses and scrolls there are dropped; the app's are kept.
+    #[test]
+    fn the_right_button_is_a_pen_the_app_below_never_sees() {
+        let at = |x: f64, y: f64| CGPoint { x, y };
+        let mut pen = None;
+        // A right-drag while recording: press, drags and release are all kept from the app.
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DOWN, at(10.0, 10.0), || true),
+            PenStep::Swallow
+        );
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DRAGGED, at(11.0, 10.0), || true),
+            PenStep::Swallow
+        );
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DRAGGED, at(40.0, 30.0), || true),
+            PenStep::Swallow
+        );
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_UP, at(40.0, 30.0), || true),
+            PenStep::Swallow
+        );
+        assert!(pen.is_none());
+        // A still right click is replayed where it went down, so menus still open.
+        right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DOWN, at(5.0, 5.0), || true);
+        right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DRAGGED, at(6.0, 5.0), || true);
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_UP, at(6.0, 5.0), || true),
+            PenStep::SwallowAndReplay(at(5.0, 5.0))
+        );
+        // Not recording, a ⌘⌃⌥ press or a press on Scrawl's windows: the app gets it all.
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DOWN, at(5.0, 5.0), || false),
+            PenStep::Pass
+        );
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_DRAGGED, at(50.0, 5.0), || false),
+            PenStep::Pass
+        );
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_UP, at(50.0, 5.0), || false),
+            PenStep::Pass
+        );
+        // A release whose press began before recording passes through.
+        assert_eq!(
+            right_pen_step(&mut pen, EVENT_RIGHT_MOUSE_UP, at(1.0, 1.0), || true),
+            PenStep::Pass
+        );
+    }
+
+    #[test]
+    fn the_replayed_right_click_carries_the_tag_the_tap_lets_through() {
+        let ev = unsafe {
+            CGEventCreateMouseEvent(
+                ptr::null(),
+                EVENT_RIGHT_MOUSE_DOWN,
+                CGPoint { x: 1.0, y: 1.0 },
+                1,
+            )
+        };
+        assert!(!ev.is_null());
+        unsafe {
+            assert_ne!(
+                CGEventGetIntegerValueField(ev, EVENT_SOURCE_USER_DATA),
+                REPLAYED_RIGHT_CLICK_TAG
+            );
+            CGEventSetIntegerValueField(ev, EVENT_SOURCE_USER_DATA, REPLAYED_RIGHT_CLICK_TAG);
+            assert_eq!(
+                CGEventGetIntegerValueField(ev, EVENT_SOURCE_USER_DATA),
+                REPLAYED_RIGHT_CLICK_TAG
+            );
+            CFRelease(ev.cast());
+        }
+    }
+
     #[test]
     fn presses_and_scrolls_on_scrawl_s_helper_windows_are_not_recorded() {
         unsafe extern "C" {
