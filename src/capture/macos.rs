@@ -1767,6 +1767,12 @@ unsafe extern "C" fn key_tap_callback(
 /// with ⇧⌘⌃⌥ held, pass through.
 static PEN: Mutex<Option<Pen>> = Mutex::new(None);
 
+/// Every place the pen's drags have been since the poller last looked, oldest first. The poller
+/// looks every 8 ms and a remote desktop sends its positions in bursts, so reading only where
+/// the pen is now (`Pen::at`) dropped the rest of a burst and left the stroke with corners.
+/// Written and taken with `PEN` held.
+static PEN_TRAIL: Mutex<Vec<CGPoint>> = Mutex::new(Vec::new());
+
 /// The last still left click, for counting a double click (`pen_step`).
 static LAST_STILL_CLICK: Mutex<Option<StillClick>> = Mutex::new(None);
 
@@ -1862,6 +1868,18 @@ fn pen_event(telemetry: &SharedCaptureTelemetry, event_type: u32, event: EventRe
         },
     );
     drop(last_click);
+    {
+        let mut trail = PEN_TRAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pen_phase(event_type) {
+            Some((_, Phase::Dragged)) if step == PenStep::Swallow && trail.len() < 4_096 => {
+                trail.push(loc);
+            }
+            Some((_, Phase::Down)) => trail.clear(),
+            _ => {}
+        }
+    }
     drop(pen);
     if step != PenStep::Pass && !matches!(pen_phase(event_type), Some((_, Phase::Dragged))) {
         scrawl_log(format!("pen: type={event_type} -> {step:?}"));
@@ -2107,9 +2125,17 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         let Some(loc) = current_mouse_location() else {
             continue;
         };
-        let tap_pen = *PEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (tap_pen, trail) = {
+            let pen = PEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let trail = std::mem::take(
+                &mut *PEN_TRAIL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            (*pen, trail)
+        };
         let loc = tap_pen.map_or(loc, |pen| pen.at);
         *telemetry
             .pointer_screen
@@ -2150,6 +2176,13 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, |stroke| stroke.pts.len() / 3);
+        // Every place the pen has been since the last look, so a burst of drags keeps its shape.
+        // The ones from before a release are inked before the stroke is closed.
+        if !pure_shift && (ink || prev_shift_ink) {
+            for at in &trail {
+                track_shift_ink(&telemetry, (at.x, at.y), true, true);
+            }
+        }
         // Hold Shift (or a mouse button) + move cursor inside the capture target = draw a
         // persistent stroke.
         track_shift_ink(&telemetry, (loc.x, loc.y), ink, prev_shift_ink);
