@@ -2,6 +2,8 @@
 
 Show an agent a problem instead of describing it.
 
+> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start. The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
+
 Press a shortcut (`⌥⇧S`) and Scrawl starts recording the screen. Talk, click around, draw on it, and press `⌥⇧S` again to finish. Scrawl records the screen, your voice, and your marks, then packs them into a compact bundle: a contact sheet of annotated keyframes (`contact-sheet.png`), individual full-resolution keyframes (`frames/frame-XX.png`), a time-aligned transcript and interaction timeline (`summary.md`), and a structured manifest (`scrawl.json`).
 
 ## Install
@@ -211,7 +213,8 @@ Preview every pane, dark and light, with the recorder listening and a combinatio
 - **Choose What to Record…** in the menu bar: the picker (Area, Window, Screen, iPhone) opens on
   the display under the pointer. Click a mode, click a window or drag an area; `Esc` cancels.
 - `⌥⇧V`: Paste both `contact-sheet.png` and `summary.md` into the active app or terminal (`⌃⌥⇧V` also works while it's the default)
-- **Normal pointer**: Clicks and scrolls pass straight through to the app underneath
+- **Hold a mouse button and drag** (macOS, this fork): draws a red marker stroke, like `⇧`. The press, drag and release never reach the app underneath, so nothing gets selected or moved. Ink starts once the press moves 3 pt
+- **Clicking while recording** (macOS, this fork): a single left click does nothing, so a stray click can't change the app. A left double click is one click on the app underneath (a triple click is a double click). A still right click opens the menu as usual. Scrolls pass straight through. Holding `⇧⌘⌃⌥`, or clicking Scrawl's own windows, passes the click through untouched
 - **Hold `⇧` (Shift) + move**: Draw a persistent red marker stroke (`#ff3b30`) on screen that fades out after release
 - **`⇧`-click**: Drop a numbered pin where you click (a press that moves under 12 pt and lets go within 1 s; longer is ink). It shows as a brief red pulse, not a lasting dot, and lands on the keyframes. A click after you've drawn in the same `⇧` hold is part of the drawing and drops no pin
 - **`⌘Z`**: Undo the last stroke
@@ -847,7 +850,7 @@ system owns differ:
 | Shortcut | `⌥⇧S`, `⌥⇧V` | `Alt+Shift+S`, `Alt+Shift+V` |
 | Menu | Menu bar item | Notification area icon (left or right click) |
 | Screen and window capture | ScreenCaptureKit | Windows.Graphics.Capture, H.264 through Media Foundation |
-| Clicks, keys, Shift ink | Mouse monitor, Accessibility key tap, modifier state | Low-level hooks and key state |
+| Clicks, keys, Shift ink | Mouse monitor, Accessibility key tap, modifier state; in this fork a mouse-button event tap (the pen) | Low-level hooks and key state |
 | Ink overlay | Metal panel | Click-through GPUI window, left out of recordings |
 | Transcription | SpeechAnalyzer, or Hex | Parakeet on device (`transcribe.cpp`), Hex's model or Scrawl's own copy |
 | Movie decoding | `scrawl-helper` (AVFoundation) | Media Foundation, in process |
