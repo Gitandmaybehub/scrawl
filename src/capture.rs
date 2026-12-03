@@ -718,6 +718,14 @@ pub struct SharedCaptureTelemetry {
     /// macOS's key event tap (`CFMachPortRef`), made once Accessibility is on (`check_key_tap`).
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     tap_port: AtomicU64,
+    /// macOS's pen tap (`CFMachPortRef`): the mouse buttons, one stage after the key tap
+    /// (`spawn_key_tap`). 0 when none.
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pen_tap_port: AtomicU64,
+    /// The button (0 left, 1 right) whose press the mouse monitor took for the pen's, -1 when
+    /// none: its release isn't a click either (`mouse_event`).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pen_monitor_button: AtomicI32,
     /// The key event tap thread's run loop (retained), so `check_key_tap` can stop it.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     tap_run_loop: AtomicU64,
@@ -779,6 +787,8 @@ impl SharedCaptureTelemetry {
             capture_source_pid: AtomicI32::new(0),
             scrawl_hit: Mutex::new(None),
             tap_port: AtomicU64::new(0),
+            pen_tap_port: AtomicU64::new(0),
+            pen_monitor_button: AtomicI32::new(-1),
             tap_run_loop: AtomicU64::new(0),
             tap_starting: AtomicBool::new(false),
             tap_tried_ms: AtomicU64::new(0),

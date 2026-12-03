@@ -1391,6 +1391,10 @@ fn check_key_tap(telemetry: &Arc<SharedCaptureTelemetry>) -> bool {
                 CGEventTapIsEnabled(tap)
             }
         };
+    let pen_tap = telemetry.pen_tap_port.load(Ordering::Acquire) as *mut c_void;
+    if trusted && !pen_tap.is_null() && unsafe { !CGEventTapIsEnabled(pen_tap) } {
+        unsafe { CGEventTapEnable(pen_tap, true) };
+    }
     if telemetry.tap_live.swap(live, Ordering::AcqRel) != live {
         scrawl_log(if live {
             "key tap live"
@@ -1473,13 +1477,16 @@ fn install_mouse_monitor(telemetry: Arc<SharedCaptureTelemetry>) -> bool {
 
 /// A mouse button or scroll in another app, from the mouse monitor (main thread). Presses and
 /// scrolls on Scrawl's helper windows (`on_scrawl`: Settings, onboarding) aren't part of what is
-/// being shown.
+/// being shown. Nor are the pen's: the monitor sees a press before the pen tap keeps it from the
+/// app below, so it makes the pen's own choice (`pen_event`) and skips that press and its
+/// release. The click the pen replays is tagged, and counts.
 fn mouse_event(
     telemetry: &SharedCaptureTelemetry,
     event: EventRef,
     on_scrawl: impl Fn(f64, f64) -> bool,
 ) {
     if !telemetry.active.load(Ordering::Acquire) {
+        telemetry.pen_monitor_button.store(-1, Ordering::Release);
         return;
     }
     let event_type = unsafe { CGEventGetType(event) };
@@ -1488,6 +1495,36 @@ fn mouse_event(
         (flags & FLAG_SHIFT) != 0 && (flags & (FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE)) == 0;
     let t_ms = telemetry.elapsed_ms();
     let loc = unsafe { CGEventGetLocation(event) };
+    let replayed =
+        unsafe { CGEventGetIntegerValueField(event, EVENT_SOURCE_USER_DATA) } == REPLAYED_CLICK_TAG;
+    if let (Some((button, phase)), false) = (pen_phase(event_type), replayed) {
+        let button = button as i32;
+        let held = &telemetry.pen_monitor_button;
+        match phase {
+            Phase::Down => {
+                let modified =
+                    flags & (FLAG_SHIFT | FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE) != 0;
+                let mine = held.load(Ordering::Acquire);
+                if telemetry.pen_tap_port.load(Ordering::Acquire) != 0
+                    && !modified
+                    && !on_scrawl(loc.x, loc.y)
+                    && (mine == -1 || mine == button)
+                {
+                    held.store(button, Ordering::Release);
+                    return;
+                }
+            }
+            Phase::Up => {
+                if held
+                    .compare_exchange(button, -1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            Phase::Dragged => {}
+        }
+    }
     match event_type {
         // A ⇧-press is never a click: a ⇧-click drops a pin, a ⇧-drag is ink (the poller's).
         EVENT_LEFT_MOUSE_DOWN | EVENT_RIGHT_MOUSE_DOWN if !on_scrawl(loc.x, loc.y) => {
@@ -1537,6 +1574,10 @@ fn stop_key_tap(telemetry: &SharedCaptureTelemetry) {
     if !tap.is_null() {
         unsafe { CGEventTapEnable(tap, false) };
     }
+    let pen_tap = telemetry.pen_tap_port.swap(0, Ordering::AcqRel) as *mut c_void;
+    if !pen_tap.is_null() {
+        unsafe { CGEventTapEnable(pen_tap, false) };
+    }
     let old = telemetry.tap_run_loop.swap(0, Ordering::AcqRel) as *mut c_void;
     if !old.is_null() {
         unsafe {
@@ -1549,18 +1590,15 @@ fn stop_key_tap(telemetry: &SharedCaptureTelemetry) {
 /// Makes the key tap on its own thread and runs it until `stop_key_tap`. It's an active tap
 /// (`kCGEventTapOptionDefault`), which needs Accessibility; a listen-only one would need Input
 /// Monitoring. It hands every event on unchanged.
+///
+/// The mouse buttons get a tap of their own, the pen tap, one stage later (`PEN_TAP_LOCATION`),
+/// on the same thread.
 fn spawn_key_tap(telemetry: Arc<SharedCaptureTelemetry>) {
     let starting = Arc::clone(&telemetry);
     let spawned = thread::Builder::new()
         .name("scrawl-key-tap".into())
         .spawn(move || {
-            let mask = (1_u64 << EVENT_KEY_DOWN)
-                | (1 << EVENT_LEFT_MOUSE_DOWN)
-                | (1 << EVENT_LEFT_MOUSE_UP)
-                | (1 << EVENT_LEFT_MOUSE_DRAGGED)
-                | (1 << EVENT_RIGHT_MOUSE_DOWN)
-                | (1 << EVENT_RIGHT_MOUSE_UP)
-                | (1 << EVENT_RIGHT_MOUSE_DRAGGED);
+            let mask = 1_u64 << EVENT_KEY_DOWN;
             let user_info = Arc::into_raw(Arc::clone(&telemetry))
                 .cast_mut()
                 .cast::<c_void>();
@@ -1587,14 +1625,44 @@ fn spawn_key_tap(telemetry: Arc<SharedCaptureTelemetry>) {
             let retained = unsafe { CFRetain(run_loop.cast_const()) } as u64;
             telemetry.tap_run_loop.store(retained, Ordering::Release);
             telemetry.tap_port.store(tap as u64, Ordering::Release);
+            let pen_tap = unsafe {
+                CGEventTapCreate(
+                    PEN_TAP_LOCATION,
+                    1,
+                    0,
+                    PEN_TAP_MASK,
+                    key_tap_callback,
+                    user_info,
+                )
+            };
+            let pen_source = if pen_tap.is_null() {
+                ptr::null_mut()
+            } else {
+                unsafe { CFMachPortCreateRunLoopSource(ptr::null(), pen_tap, 0) }
+            };
+            scrawl_log(format!("pen tap: CGEventTapCreate -> {pen_tap:p}"));
+            if !pen_source.is_null() {
+                telemetry
+                    .pen_tap_port
+                    .store(pen_tap as u64, Ordering::Release);
+            }
             telemetry.tap_starting.store(false, Ordering::Release);
             unsafe {
                 CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, true);
+                if !pen_source.is_null() {
+                    CFRunLoopAddSource(run_loop, pen_source, kCFRunLoopCommonModes);
+                    CGEventTapEnable(pen_tap, true);
+                }
                 CFRunLoopRun();
                 CGEventTapEnable(tap, false);
                 CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
                 CFRelease(source);
+                if !pen_source.is_null() {
+                    CGEventTapEnable(pen_tap, false);
+                    CFRunLoopRemoveSource(run_loop, pen_source, kCFRunLoopCommonModes);
+                    CFRelease(pen_source);
+                }
             }
             if telemetry
                 .tap_run_loop
@@ -1622,9 +1690,11 @@ unsafe extern "C" fn key_tap_callback(
     let telemetry = unsafe { &*user_info.cast::<SharedCaptureTelemetry>() };
     if event_type == EVENT_TAP_DISABLED_BY_TIMEOUT || event_type == EVENT_TAP_DISABLED_BY_USER_INPUT
     {
-        let tap = telemetry.tap_port.load(Ordering::Acquire) as *mut c_void;
-        if !tap.is_null() {
-            unsafe { CGEventTapEnable(tap, true) };
+        for port in [&telemetry.tap_port, &telemetry.pen_tap_port] {
+            let tap = port.load(Ordering::Acquire) as *mut c_void;
+            if !tap.is_null() {
+                unsafe { CGEventTapEnable(tap, true) };
+            }
         }
         return event;
     }
@@ -1690,10 +1760,44 @@ unsafe extern "C" fn key_tap_callback(
 }
 
 /// Either mouse button is the pen while recording: its press, drags and release are kept from
-/// the app below (no selecting, no dragging, no menu), and the HID poller inks from the buttons'
-/// state. A click that doesn't move is replayed once let go, so clicking, double-clicking and
-/// menus still work. Presses on Scrawl's own windows, and presses with ⇧⌘⌃⌥ held, pass through.
+/// the app below (no selecting, no dragging, no menu), and the HID poller inks from the pen.
+/// Hold and drag draws. A left double click that doesn't move is one click on the app below (a
+/// triple click is a double click there); a single left click does nothing. A still right click
+/// is replayed once let go, so menus still work. Presses on Scrawl's own windows, and presses
+/// with ⇧⌘⌃⌥ held, pass through.
 static PEN: Mutex<Option<Pen>> = Mutex::new(None);
+
+/// The last still left click, for counting a double click (`pen_step`).
+static LAST_STILL_CLICK: Mutex<Option<StillClick>> = Mutex::new(None);
+
+/// `kCGAnnotatedSessionEventTap`: where the pen tap sits. The mouse's button state is kept one
+/// stage earlier, at the session tap, and an event dropped there never reaches it. Chrome Remote
+/// Desktop sends button states, not presses (`CGPostMouseEvent`), so with the button never down
+/// macOS turned every move of a held button into a new press and never sent the release: no ink
+/// and no click while recording (2026-12-03). Dropped here the state is right and the app below
+/// still never sees the event.
+const PEN_TAP_LOCATION: u32 = 2;
+
+const PEN_TAP_MASK: u64 = (1 << EVENT_LEFT_MOUSE_DOWN)
+    | (1 << EVENT_LEFT_MOUSE_UP)
+    | (1 << EVENT_LEFT_MOUSE_DRAGGED)
+    | (1 << EVENT_RIGHT_MOUSE_DOWN)
+    | (1 << EVENT_RIGHT_MOUSE_UP)
+    | (1 << EVENT_RIGHT_MOUSE_DRAGGED);
+
+/// How long after one still left click the next still counts with it, and how far apart (points)
+/// they may land. A little looser than a local mouse's, for a remote desktop's lag.
+const DOUBLE_CLICK_MS: u64 = 600;
+const DOUBLE_CLICK_PT: f64 = 8.0;
+
+/// A left click that didn't move: when it was let go, where it went down, and which click of a
+/// run it was (1 single, 2 double…).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StillClick {
+    t_ms: u64,
+    at: CGPoint,
+    count: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pen {
@@ -1736,14 +1840,29 @@ fn pen_event(telemetry: &SharedCaptureTelemetry, event_type: u32, event: EventRe
     let flags = unsafe { CGEventGetFlags(event) };
     let modified = flags & (FLAG_SHIFT | FLAG_COMMAND | FLAG_CONTROL | FLAG_ALTERNATE) != 0;
     let click_state = unsafe { CGEventGetIntegerValueField(event, MOUSE_EVENT_CLICK_STATE) };
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now_ms = STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64;
     let mut pen = PEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let step = pen_step(&mut pen, event_type, loc, click_state, || {
-        telemetry.active.load(Ordering::Acquire)
-            && !modified
-            && !telemetry.on_scrawl_window(loc.x, loc.y)
-    });
+    let mut last_click = LAST_STILL_CLICK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let step = pen_step(
+        &mut pen,
+        &mut last_click,
+        now_ms,
+        event_type,
+        loc,
+        click_state,
+        || {
+            telemetry.active.load(Ordering::Acquire)
+                && !modified
+                && !telemetry.on_scrawl_window(loc.x, loc.y)
+        },
+    );
+    drop(last_click);
+    drop(pen);
     if step != PenStep::Pass && !matches!(pen_phase(event_type), Some((_, Phase::Dragged))) {
         scrawl_log(format!("pen: type={event_type} -> {step:?}"));
     }
@@ -1768,9 +1887,12 @@ enum PenStep {
 
 /// What to do with one mouse-button event, given the pen's state. `can_ink` is asked on a press
 /// only: recording, no modifiers, not on Scrawl's own windows. While one button is the pen, the
-/// other button's events pass through.
+/// other button's events pass through. `last_click` and `now_ms` count still left clicks: the
+/// second of a run is replayed as one click, the third as the second of a double click, and so on.
 fn pen_step(
     pen: &mut Option<Pen>,
+    last_click: &mut Option<StillClick>,
+    now_ms: u64,
     event_type: u32,
     loc: CGPoint,
     click_state: i64,
@@ -1794,6 +1916,7 @@ fn pen_step(
             if pen.is_some() {
                 PenStep::Swallow
             } else {
+                *last_click = None;
                 PenStep::Pass
             }
         }
@@ -1806,8 +1929,37 @@ fn pen_step(
             None => PenStep::Pass,
         },
         Phase::Up => match pen.take() {
-            Some(p) if !p.moved => PenStep::SwallowAndReplay(p),
-            Some(_) => PenStep::Swallow,
+            Some(p) if p.moved => {
+                *last_click = None;
+                PenStep::Swallow
+            }
+            // A still right click: the menu, as ever.
+            Some(p) if p.button != 0 => {
+                *last_click = None;
+                PenStep::SwallowAndReplay(p)
+            }
+            Some(p) => {
+                let count = last_click
+                    .filter(|last| {
+                        now_ms.saturating_sub(last.t_ms) <= DOUBLE_CLICK_MS
+                            && (p.start.x - last.at.x).hypot(p.start.y - last.at.y)
+                                <= DOUBLE_CLICK_PT
+                    })
+                    .map_or(1, |last| last.count + 1);
+                *last_click = Some(StillClick {
+                    t_ms: now_ms,
+                    at: p.start,
+                    count,
+                });
+                if count >= 2 {
+                    PenStep::SwallowAndReplay(Pen {
+                        click_state: count - 1,
+                        ..p
+                    })
+                } else {
+                    PenStep::Swallow
+                }
+            }
             None => PenStep::Pass,
         },
     }
@@ -2252,7 +2404,10 @@ mod tests {
                 EVENT_RIGHT_MOUSE_UP,
             ),
         ] {
-            let mut pen = None;
+            let (mut pen, mut last) = (None, None);
+            let mut step = |pen: &mut Option<Pen>, kind, p, can_ink: bool| {
+                pen_step(pen, &mut last, 0, kind, p, 1, || can_ink)
+            };
             // A drag while recording: press, drags and release are all kept from the app.
             for (kind, p) in [
                 (down, at(10.0, 10.0)),
@@ -2260,61 +2415,182 @@ mod tests {
                 (drag, at(40.0, 30.0)),
                 (up, at(40.0, 30.0)),
             ] {
-                assert_eq!(pen_step(&mut pen, kind, p, 1, || true), PenStep::Swallow);
+                assert_eq!(step(&mut pen, kind, p, true), PenStep::Swallow);
             }
             assert!(pen.is_none());
-            // The pen follows its drags: the polled cursor stands still while they're swallowed.
-            pen_step(&mut pen, down, at(10.0, 10.0), 1, || true);
-            pen_step(&mut pen, drag, at(70.0, 44.0), 1, || true);
+            // The pen follows its drags.
+            step(&mut pen, down, at(10.0, 10.0), true);
+            step(&mut pen, drag, at(70.0, 44.0), true);
             assert_eq!(
                 pen.map(|p| (p.start, p.at, p.moved)),
                 Some((at(10.0, 10.0), at(70.0, 44.0), true))
             );
-            pen_step(&mut pen, up, at(70.0, 44.0), 1, || true);
-            // A still click (or the second of a double click) is replayed where it went down.
-            pen_step(&mut pen, down, at(5.0, 5.0), 2, || true);
-            pen_step(&mut pen, drag, at(6.0, 5.0), 2, || true);
-            let PenStep::SwallowAndReplay(click) = pen_step(&mut pen, up, at(6.0, 5.0), 2, || true)
-            else {
-                panic!("a still click is replayed");
-            };
-            assert_eq!((click.start, click.click_state), (at(5.0, 5.0), 2));
-            assert_eq!(click.button, u32::from(down == EVENT_RIGHT_MOUSE_DOWN));
+            step(&mut pen, up, at(70.0, 44.0), true);
             // Not recording, a modifier held or a press on Scrawl's windows: the app gets it all.
             for (kind, p) in [
                 (down, at(5.0, 5.0)),
                 (drag, at(50.0, 5.0)),
                 (up, at(50.0, 5.0)),
             ] {
-                assert_eq!(pen_step(&mut pen, kind, p, 1, || false), PenStep::Pass);
+                assert_eq!(step(&mut pen, kind, p, false), PenStep::Pass);
             }
             // A release whose press began before recording passes through.
+            assert_eq!(step(&mut pen, up, at(1.0, 1.0), true), PenStep::Pass);
+        }
+        // A still right click is replayed where it went down: the menu.
+        let (mut pen, mut last) = (None, None);
+        pen_step(
+            &mut pen,
+            &mut last,
+            0,
+            EVENT_RIGHT_MOUSE_DOWN,
+            at(5.0, 5.0),
+            1,
+            || true,
+        );
+        pen_step(
+            &mut pen,
+            &mut last,
+            0,
+            EVENT_RIGHT_MOUSE_DRAGGED,
+            at(6.0, 5.0),
+            1,
+            || true,
+        );
+        let PenStep::SwallowAndReplay(click) = pen_step(
+            &mut pen,
+            &mut last,
+            0,
+            EVENT_RIGHT_MOUSE_UP,
+            at(6.0, 5.0),
+            1,
+            || true,
+        ) else {
+            panic!("a still right click is replayed");
+        };
+        assert_eq!(
+            (click.button, click.start, click.click_state),
+            (1, at(5.0, 5.0), 1)
+        );
+        // While the left button is the pen, the right button's events pass through.
+        let mut pen = None;
+        pen_step(
+            &mut pen,
+            &mut last,
+            0,
+            EVENT_LEFT_MOUSE_DOWN,
+            at(1.0, 1.0),
+            1,
+            || true,
+        );
+        for kind in [EVENT_RIGHT_MOUSE_DOWN, EVENT_RIGHT_MOUSE_UP] {
             assert_eq!(
-                pen_step(&mut pen, up, at(1.0, 1.0), 1, || true),
+                pen_step(&mut pen, &mut last, 0, kind, at(1.0, 1.0), 1, || true),
                 PenStep::Pass
             );
         }
-        // While the left button is the pen, the right button's events pass through.
-        let mut pen = None;
-        pen_step(&mut pen, EVENT_LEFT_MOUSE_DOWN, at(1.0, 1.0), 1, || true);
+        assert!(pen.is_some());
+    }
+
+    /// 2026-12-03: hold and drag draws; a left double click is one click on the app below.
+    #[test]
+    fn a_left_double_click_is_one_click_below_and_a_single_click_is_none() {
+        type State = (Option<Pen>, Option<StillClick>);
+        let at = |x: f64, y: f64| CGPoint { x, y };
+        let step = |s: &mut State, t: u64, kind: u32, p: CGPoint| {
+            pen_step(&mut s.0, &mut s.1, t, kind, p, 1, || true)
+        };
+        // One still left click at `p`, let go at `t` ms.
+        let click = |s: &mut State, t: u64, p: CGPoint| {
+            assert_eq!(step(s, t, EVENT_LEFT_MOUSE_DOWN, p), PenStep::Swallow);
+            step(s, t, EVENT_LEFT_MOUSE_UP, p)
+        };
+        let replayed = |step: PenStep| match step {
+            PenStep::SwallowAndReplay(c) => Some((c.button, c.start, c.click_state)),
+            _ => None,
+        };
+        let mut s: State = (None, None);
+        // A single click reaches nothing.
+        assert_eq!(click(&mut s, 1_000, at(50.0, 50.0)), PenStep::Swallow);
+        // The second, soon and close by, is one click where it went down.
         assert_eq!(
-            pen_step(&mut pen, EVENT_RIGHT_MOUSE_DOWN, at(1.0, 1.0), 1, || true),
-            PenStep::Pass
+            replayed(click(&mut s, 1_300, at(52.0, 51.0))),
+            Some((0, at(52.0, 51.0), 1))
         );
+        // A third is the second of a double click on the app below.
         assert_eq!(
-            pen_step(&mut pen, EVENT_RIGHT_MOUSE_UP, at(1.0, 1.0), 1, || true),
-            PenStep::Pass
+            replayed(click(&mut s, 1_600, at(52.0, 51.0))),
+            Some((0, at(52.0, 51.0), 2))
         );
+        // Too late, or too far away, starts over.
+        let late = 1_601 + DOUBLE_CLICK_MS;
+        assert_eq!(click(&mut s, late, at(52.0, 51.0)), PenStep::Swallow);
+        assert_eq!(click(&mut s, 3_000, at(300.0, 51.0)), PenStep::Swallow);
+        assert!(replayed(click(&mut s, 3_200, at(300.0, 51.0))).is_some());
+        // A stroke between two clicks starts over too.
+        assert_eq!(click(&mut s, 5_000, at(10.0, 10.0)), PenStep::Swallow);
+        step(&mut s, 5_100, EVENT_LEFT_MOUSE_DOWN, at(10.0, 10.0));
+        step(&mut s, 5_100, EVENT_LEFT_MOUSE_DRAGGED, at(60.0, 10.0));
         assert_eq!(
-            pen_step(&mut pen, EVENT_LEFT_MOUSE_UP, at(1.0, 1.0), 1, || true),
-            PenStep::SwallowAndReplay(Pen {
-                button: 0,
-                start: at(1.0, 1.0),
-                at: at(1.0, 1.0),
-                moved: false,
-                click_state: 1
-            })
+            step(&mut s, 5_100, EVENT_LEFT_MOUSE_UP, at(60.0, 10.0)),
+            PenStep::Swallow
         );
+        assert_eq!(click(&mut s, 5_200, at(10.0, 10.0)), PenStep::Swallow);
+    }
+
+    /// 2026-12-03: the mouse monitor sees a press before the pen tap drops it, so every stroke
+    /// was also a "dragged" and every dead single click a "clicked" in the capture.
+    #[test]
+    fn the_pen_s_presses_are_not_clicks_but_the_click_it_replays_is() {
+        let telemetry = session(1000.0, 1000.0);
+        // The pen tap is up.
+        telemetry.pen_tap_port.store(1, Ordering::Release);
+        let send = |kind: u32, (x, y): (f64, f64), replayed: bool| {
+            let button = u32::from(kind == EVENT_RIGHT_MOUSE_DOWN || kind == EVENT_RIGHT_MOUSE_UP);
+            let cg =
+                unsafe { CGEventCreateMouseEvent(ptr::null(), kind, CGPoint { x, y }, button) };
+            assert!(!cg.is_null());
+            if replayed {
+                unsafe {
+                    CGEventSetIntegerValueField(cg, EVENT_SOURCE_USER_DATA, REPLAYED_CLICK_TAG)
+                };
+            }
+            mouse_event(&telemetry, cg, |_, _| false);
+            unsafe { CFRelease(cg.cast()) };
+        };
+        // A stroke and a dead single click: the pen's.
+        send(EVENT_LEFT_MOUSE_DOWN, (100.0, 100.0), false);
+        send(EVENT_LEFT_MOUSE_UP, (400.0, 300.0), false);
+        send(EVENT_LEFT_MOUSE_DOWN, (500.0, 500.0), false);
+        send(EVENT_LEFT_MOUSE_UP, (500.0, 500.0), false);
+        // The second click of a double click, then the click the pen replays for it.
+        send(EVENT_LEFT_MOUSE_DOWN, (500.0, 500.0), false);
+        send(EVENT_LEFT_MOUSE_UP, (500.0, 500.0), false);
+        send(EVENT_LEFT_MOUSE_DOWN, (500.0, 500.0), true);
+        send(EVENT_LEFT_MOUSE_UP, (500.0, 500.0), true);
+        let (events, _) = telemetry.finish_session();
+        assert!(
+            matches!(events[..], [InteractionEvent::Click { x, y, .. }] if (x - 0.5).abs() < 1e-3 && (y - 0.5).abs() < 1e-3),
+            "{events:?}"
+        );
+    }
+
+    /// 2026-12-03: under Chrome Remote Desktop a press dropped at the session tap never set the
+    /// button state, so every move was a new press and the release never came.
+    #[test]
+    fn the_pen_tap_sits_after_the_button_state_is_kept() {
+        assert_eq!(PEN_TAP_LOCATION, 2, "kCGAnnotatedSessionEventTap");
+        for kind in [
+            EVENT_LEFT_MOUSE_DOWN,
+            EVENT_LEFT_MOUSE_DRAGGED,
+            EVENT_LEFT_MOUSE_UP,
+            EVENT_RIGHT_MOUSE_DOWN,
+            EVENT_RIGHT_MOUSE_DRAGGED,
+            EVENT_RIGHT_MOUSE_UP,
+        ] {
+            assert_ne!(PEN_TAP_MASK & (1 << kind), 0);
+        }
+        assert_eq!(PEN_TAP_MASK & (1 << EVENT_KEY_DOWN), 0);
     }
 
     /// 2026-11-17: a press the tap swallowed never showed in the polled button state, so a held
