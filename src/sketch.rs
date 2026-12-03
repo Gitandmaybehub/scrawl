@@ -1094,9 +1094,65 @@ pub fn smooth_laser_points(points: &[([f32; 2], f32)]) -> Vec<([f32; 2], f32)> {
     curve
 }
 
+/// A stroke's points farther apart than this (pixels) get points put between them.
+const SPARSE_GAP_PX: f32 = 6.0;
+/// How far apart (pixels) the points put between two sparse ones are, at the closest.
+const SPARSE_STEP_PX: f32 = 3.0;
+/// The most pieces one gap is cut into: a remote desktop's 25 or so positions a second against a
+/// local mouse's 120. More would read as a slow stroke, which is drawn thick.
+const SPARSE_PIECES: usize = 5;
+
+/// Fills the gaps of a sparsely sampled stroke with points on the curve through its points (a
+/// centripetal Catmull-Rom spline, which passes through every point and doesn't loop at corners).
+/// A remote desktop sends some 25 pointer positions a second, so a quick circle arrived as a
+/// dozen points 150 px apart and was drawn as a polygon (2026-12-03). Each gap gets the points a
+/// local mouse would have given, no more, so the stroke keeps the weight of its speed. A stroke
+/// from a local mouse, whose points are a few pixels apart, comes back as it was.
+pub fn fill_sparse_points(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if points.len() < 3
+        || points
+            .windows(2)
+            .all(|pair| distance(pair[0], pair[1]) <= SPARSE_GAP_PX)
+    {
+        return points.to_vec();
+    }
+    let at = |i: isize| points[i.clamp(0, points.len() as isize - 1) as usize];
+    let mut filled = Vec::with_capacity(points.len() * 4);
+    filled.push(points[0]);
+    for i in 0..points.len() - 1 {
+        let (p1, p2) = (points[i], points[i + 1]);
+        let gap = distance(p1, p2);
+        if gap > SPARSE_GAP_PX {
+            let (p0, p3) = (at(i as isize - 1), at(i as isize + 2));
+            // Knots by the square root of each chord: the centripetal parameterization.
+            let knot = |a: [f32; 2], b: [f32; 2]| distance(a, b).sqrt().max(1e-3);
+            let t1 = knot(p0, p1);
+            let t2 = t1 + knot(p1, p2);
+            let t3 = t2 + knot(p2, p3);
+            let mix = |a: [f32; 2], b: [f32; 2], ta: f32, tb: f32, t: f32| {
+                lerp(a, b, (t - ta) / (tb - ta))
+            };
+            let steps = ((gap / SPARSE_STEP_PX).ceil() as usize).min(SPARSE_PIECES);
+            for step in 1..steps {
+                let t = t1 + (t2 - t1) * step as f32 / steps as f32;
+                let a1 = mix(p0, p1, 0.0, t1, t);
+                let a2 = mix(p1, p2, t1, t2, t);
+                let a3 = mix(p2, p3, t2, t3, t);
+                let b1 = mix(a1, a2, 0.0, t2, t);
+                let b2 = mix(a2, a3, t1, t3, t);
+                filled.push(mix(b1, b2, t1, t2, t));
+            }
+        }
+        filled.push(p2);
+    }
+    filled
+}
+
 /// Smooths a persistent ink stroke into `(point, pressure_scale)` samples using
 /// tldraw's streamline filter + midpoint quadratic Bezier curves + simulated velocity pressure.
+/// Sparse points are filled in first (`fill_sparse_points`).
 pub fn smooth_ink_points(points: &[[f32; 2]]) -> Vec<([f32; 2], f32)> {
+    let points = &fill_sparse_points(points)[..];
     if points.is_empty() {
         return Vec::new();
     }
@@ -1244,6 +1300,7 @@ pub fn freehand_outline(points: &[[f32; 2]], options: &FreehandOptions) -> Vec<[
     if input.is_empty() {
         return Vec::new();
     }
+    let mut input = fill_sparse_points(&input);
     let size = options.size;
     let thinning = options.thinning.clamp(-1.0, 1.0);
     let radius = |pressure: f32| size * (0.5 - thinning * (0.5 - pressure));
@@ -1449,6 +1506,61 @@ mod tests {
     use super::*;
 
     /// A pin pulses once and is gone: nothing click-related stays on screen while recording.
+    /// 2026-12-03: through a remote desktop a quick circle arrived as a dozen points and was
+    /// drawn as a polygon.
+    #[test]
+    fn a_sparse_stroke_is_filled_along_the_curve_through_its_points() {
+        let (cx, cy, r) = (400.0_f32, 300.0_f32, 150.0_f32);
+        let circle: Vec<[f32; 2]> = (0..=12)
+            .map(|i| {
+                let a = i as f32 / 12.0 * std::f32::consts::TAU;
+                [cx + r * a.cos(), cy + r * a.sin()]
+            })
+            .collect();
+        let filled = fill_sparse_points(&circle);
+        // Every point it was given is still there, in order.
+        let mut rest = filled.iter();
+        for p in &circle {
+            assert!(rest.any(|q| q == p), "{p:?} is kept");
+        }
+        // Each gap is cut in `SPARSE_PIECES`, and it is round: a 12-gon's sides sag 5 px inside
+        // the circle.
+        assert_eq!(filled.len(), 12 * SPARSE_PIECES + 1);
+        let side = distance(circle[0], circle[1]);
+        for pair in filled.windows(2) {
+            assert!(distance(pair[0], pair[1]) <= side / 3.0, "{pair:?}");
+        }
+        for p in &filled {
+            let off = (distance(*p, [cx, cy]) - r).abs();
+            assert!(off < 2.5, "{p:?} is {off} px off the circle");
+        }
+        // A stroke from a local mouse, and one too short to curve, come back as they were.
+        let dense: Vec<[f32; 2]> = (0..200)
+            .map(|i| [i as f32 * 2.0, (i as f32 * 0.1).sin() * 40.0])
+            .collect();
+        assert_eq!(fill_sparse_points(&dense), dense);
+        let line = [[0.0, 0.0], [300.0, 0.0]];
+        assert_eq!(fill_sparse_points(&line), line);
+        assert!(fill_sparse_points(&[]).is_empty());
+        // Points on top of each other at an end or in the middle make no NaN.
+        let stacked = [
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+        ];
+        assert!(
+            fill_sparse_points(&stacked)
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+        // The live stroke is filled too.
+        let live = smooth_ink_points(&circle);
+        assert!(live.len() > 100, "{} points", live.len());
+    }
+
     #[test]
     fn a_pin_pulse_grows_fades_and_ends() {
         let (r0, a0) = pin_pulse(0).unwrap();
