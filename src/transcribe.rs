@@ -139,7 +139,7 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
     };
     let live = audio.live.take();
     let engine = Engine::preferred();
-    run(
+    let mut transcript = run(
         engine,
         || match engine {
             Engine::Apple => Ok(None),
@@ -150,7 +150,56 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
             live.and_then(|live| finish_live(live, audio))
                 .unwrap_or_else(|| apple(wav))
         },
-    )
+    );
+    fix_names(&mut transcript);
+    transcript
+}
+
+/// Names every engine mishears, as (heard, meant). Speech models hear his business, GNG, as
+/// the more common "G&G". Matched whole-word and case-insensitively; the spoken spacing
+/// "G & G" is caught too.
+const NAME_FIXES: &[(&str, &str)] = &[("G&G", "GNG"), ("G & G", "GNG")];
+
+/// Fixes misheard names in the text, the segments and the word timings alike, so the summary,
+/// `scrawl.json` and phrase lookups (`zoom --at`) all agree.
+fn fix_names(transcript: &mut TranscriptData) {
+    transcript.text = fix_names_in(&transcript.text);
+    for segment in &mut transcript.segments {
+        segment.text = fix_names_in(&segment.text);
+    }
+    for word in &mut transcript.words {
+        word.text = fix_names_in(&word.text);
+    }
+}
+
+fn fix_names_in(text: &str) -> String {
+    let mut out = text.to_string();
+    for (heard, meant) in NAME_FIXES {
+        let lower = out.to_ascii_lowercase();
+        let needle = heard.to_ascii_lowercase();
+        let mut fixed = String::with_capacity(out.len());
+        let mut last = 0;
+        for (at, _) in lower.match_indices(&needle) {
+            let end = at + needle.len();
+            let before_ok = out[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after_ok = out[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if at < last || !before_ok || !after_ok {
+                continue;
+            }
+            fixed.push_str(&out[last..at]);
+            fixed.push_str(meant);
+            last = end;
+        }
+        fixed.push_str(&out[last..]);
+        out = fixed;
+    }
+    out
 }
 
 /// The transcript made while recording, or `None` (logged) to transcribe the WAV instead.
@@ -273,6 +322,33 @@ mod tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn misheard_gng_is_written_gng_everywhere() {
+        assert_eq!(
+            fix_names_in("So the G&G robot. To get G&G. g&g and G & G"),
+            "So the GNG robot. To get GNG. GNG and GNG"
+        );
+        assert_eq!(fix_names_in("AG&GX stays"), "AG&GX stays");
+        let mut transcript = TranscriptData {
+            text: "the G&G robot".into(),
+            segments: vec![crate::model::TranscriptSegment {
+                t0: 0,
+                t1: 1,
+                text: "the G&G robot".into(),
+            }],
+            words: vec![crate::model::WordTiming {
+                t0: 0,
+                t1: 1,
+                text: "G&G.".into(),
+            }],
+            ..Default::default()
+        };
+        fix_names(&mut transcript);
+        assert_eq!(transcript.text, "the GNG robot");
+        assert_eq!(transcript.segments[0].text, "the GNG robot");
+        assert_eq!(transcript.words[0].text, "GNG.");
     }
 
     #[test]
