@@ -162,7 +162,7 @@ const NAME_FIXES: &[(&str, &str)] = &[("G&G", "GNG"), ("G & G", "GNG")];
 
 /// Fixes misheard names in the text, the segments and the word timings alike, so the summary,
 /// `scrawl.json` and phrase lookups (`zoom --at`) all agree.
-fn fix_names(transcript: &mut TranscriptData) {
+pub(crate) fn fix_names(transcript: &mut TranscriptData) {
     transcript.text = fix_names_in(&transcript.text);
     for segment in &mut transcript.segments {
         segment.text = fix_names_in(&segment.text);

@@ -368,10 +368,19 @@ fn transcribe_one(dir: &Path) {
 /// keyframe's words, `scrawl.json` and `summary.md`. Returns `false` (and keeps the marker)
 /// while there's still no model.
 pub fn transcribe_again(dir: &Path) -> Result<bool> {
+    transcribe_again_with(dir, crate::helper::transcribe)
+}
+
+/// `transcribe_again` with the transcriber passed in, so tests need no speech model. Misheard
+/// names are fixed as in a capture's own transcript (`transcribe::fix_names`).
+fn transcribe_again_with(
+    dir: &Path,
+    transcribe: impl FnOnce(&Path) -> Result<crate::model::TranscriptData>,
+) -> Result<bool> {
     let (dir, mut bundle) = crate::handoff::load_bundle(dir)?;
     let wav = dir.join(bundle.audio.as_deref().unwrap_or("audio.wav"));
     anyhow::ensure!(wav.is_file(), "the bundle has no audio.wav any more");
-    let transcript = crate::helper::transcribe(&wav)?;
+    let mut transcript = transcribe(&wav)?;
     if transcript
         .missing
         .as_ref()
@@ -379,6 +388,7 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
+    crate::transcribe::fix_names(&mut transcript);
     let times: Vec<u64> = bundle.keyframes.iter().map(|k| k.t).collect();
     let said = crate::keyframes::said_per_keyframe(&times, &[], &transcript);
     for (frame, said) in bundle.keyframes.iter_mut().zip(said) {
@@ -400,6 +410,51 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bundle saved before the speech model arrived gets "GNG", not "G&G", when it is
+    /// transcribed again, the same as a capture transcribed at once.
+    #[test]
+    fn transcribing_again_writes_gng_where_the_model_heard_g_and_g() {
+        let root = std::env::temp_dir().join(format!("scrawl-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, _, _) = crate::generate_demo_bundle(Some(root.join("demo.scrawl"))).unwrap();
+        std::fs::write(dir.join("audio.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join(PENDING), b"").unwrap();
+        let heard = |_: &Path| -> Result<crate::model::TranscriptData> {
+            Ok(crate::model::TranscriptData {
+                source: "speech-analyzer".into(),
+                text: "The G&G robot sent it twice.".into(),
+                segments: vec![crate::model::TranscriptSegment {
+                    t0: 0,
+                    t1: 9_000,
+                    text: "The G&G robot sent it twice.".into(),
+                }],
+                words: vec![crate::model::WordTiming {
+                    t0: 300,
+                    t1: 700,
+                    text: "G&G".into(),
+                }],
+                ..Default::default()
+            })
+        };
+
+        assert!(transcribe_again_with(&dir, heard).unwrap());
+
+        let (_, bundle) = crate::handoff::load_bundle(&dir).unwrap();
+        assert_eq!(bundle.transcript.text, "The GNG robot sent it twice.");
+        assert_eq!(
+            bundle.transcript.segments[0].text,
+            "The GNG robot sent it twice."
+        );
+        assert_eq!(bundle.transcript.words[0].text, "GNG");
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            summary.contains("GNG") && !summary.contains("G&G"),
+            "{summary}"
+        );
+        assert!(!dir.join(PENDING).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn line(status: &str) -> crate::helper::SpeechModelLine {
         crate::helper::SpeechModelLine {
