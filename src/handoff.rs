@@ -881,11 +881,26 @@ pub fn set_config_value_in(path: &Path, key: &str, value: serde_json::Value) -> 
     let tmp = path.with_extension("json.tmp");
     let mut body = serde_json::to_vec_pretty(&config)?;
     body.push(b'\n');
-    fs::write(&tmp, body)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // A fresh inode created 0600 (a leftover temp file is removed first), so the token is
+        // never written into a file other accounts can read, not even for a moment.
+        let _ = fs::remove_file(&tmp);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("Could not write {}", tmp.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&body)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, body)?;
     }
     fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
 }
@@ -1941,6 +1956,46 @@ mod tests {
         assert_eq!(
             load_config_from(&config_path).ingest_token.as_deref(),
             Some(token.as_str())
+        );
+    }
+
+    /// Saving a setting rewrites the whole config, token included, through `config.json.tmp`.
+    /// That temp file is a fresh `0600` file, so a leftover readable one (or a reader holding it
+    /// open) never sees the token.
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_setting_never_writes_the_token_into_a_readable_temp_file() {
+        use std::io::{Read as _, Seek as _};
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::write(&path, br#"{"ingestToken":"secret-token-for-test"}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, b"").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        // A reader that opened the leftover temp file while it was still 0644.
+        let mut held = fs::File::open(&tmp).unwrap();
+
+        set_config_value_in(&path, "autoSend", serde_json::Value::Bool(false)).unwrap();
+
+        let mut seen = String::new();
+        held.rewind().unwrap();
+        held.read_to_string(&mut seen).unwrap();
+        assert!(
+            !seen.contains("secret-token-for-test"),
+            "held descriptor saw the token"
+        );
+        assert!(!tmp.exists());
+        let config = load_config_from(&path);
+        assert_eq!(
+            config.ingest_token.as_deref(),
+            Some("secret-token-for-test")
+        );
+        assert_eq!(config.auto_send, Some(false));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 
