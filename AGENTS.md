@@ -2,7 +2,17 @@
 
 Scrawl is the human-to-agent half of a feedback loop: the agent builds, the human looks, points, talks and draws, and the agent understands what was meant and acts. A capture (`⌥⇧S` on macOS, a cabled iPhone (mirror plus native video), or ScrawlKit's three-finger long press inside an iOS app) records the screen, voice, cursor, clicks and `⇧` ink, and Scrawl compiles it into a compact `.scrawl` bundle (`contact-sheet.png`, `frames/frame-XX.png`, `summary.md`, `scrawl.json`, `recording.mp4` or `recording.mov`, and `audio.wav`) in `~/Library/Application Support/scrawl/captures/`. The Mac app is Rust + GPUI with a Swift helper (`scrawl-helper`); ScrawlKit recordings are imported with `scrawl import` (`Sources/ScrawlKit`). See README for the iPhone, ScrawlKit and testing.
 
-## Principles
+## About this fork (`Gitandmaybehub/scrawl`)
+
+This repository is Christian's fork of upstream `kitlangton/scrawl`. Custom merged changes on `main` (as of 2026-12-13):
+
+- **PR #1 (`fix/pen-under-remote-desktop`)**: adds a macOS mouse pen that works over Chrome Remote Desktop, draws smooth curves through sparse remote-desktop points, treats a left double click as a click, and writes the sign-in token file private from the start.
+- **PR #2**: updates `README.md` with fork notes explaining the mouse pen and source build.
+- **PR #3 (`fix/gng-spelling`)**: updates transcripts to write `GNG` where speech models hear `G&G`.
+
+The sections below come from upstream `kitlangton/scrawl` and describe the core architecture.
+
+## Principles (upstream `kitlangton/scrawl`)
 
 1. **The human's time is the scarce resource.** Starting (`⌥⇧S`), marking (`⇧`) and delivering (auto-routing or `⌥⇧V`) should feel instant and take as few steps as possible.
 2. **Don't make the agent guess what Scrawl can capture.** When the OS, window server, Accessibility tree, browser page or host app knows which window, element, URL or session is on screen, record that fact instead of leaving the agent to infer it from pixels and words like "this part" or "here".
