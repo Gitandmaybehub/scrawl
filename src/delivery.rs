@@ -249,14 +249,28 @@ pub fn retry_due(captures: &Path, now: u64, forward: Forward) -> Report {
 
 /// Retries pending deliveries in `captures` every 15 s for as long as the process runs;
 /// `on_sent` hears about each that went through.
-pub fn spawn_retries(captures: PathBuf, forward: Forward, on_sent: fn(&Path, &Pending)) {
+pub fn spawn_retries(
+    captures: impl Fn() -> PathBuf + Send + 'static,
+    forward: Forward,
+    on_sent: fn(&Path, &Pending),
+) {
+    let initial = captures();
     let _ = std::thread::Builder::new()
         .name("scrawl-deliver".into())
         .spawn(move || {
+            // Keep checking previous locations through the delivery retry window.
+            let mut roots = std::collections::BTreeMap::from([(initial, crate::now_epoch_ms())]);
             loop {
                 std::thread::sleep(SCAN_EVERY);
-                for (dir, pending) in retry_due(&captures, crate::now_epoch_ms(), forward).sent {
-                    on_sent(&dir, &pending);
+                let now = crate::now_epoch_ms();
+                roots.insert(captures(), now);
+                roots.retain(|_, last| {
+                    now.saturating_sub(*last) <= GIVE_UP_AFTER_MS + 30 * 60 * 1000
+                });
+                for root in roots.keys() {
+                    for (dir, pending) in retry_due(root, now, forward).sent {
+                        on_sent(&dir, &pending);
+                    }
                 }
             }
         });

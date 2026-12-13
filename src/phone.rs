@@ -1295,7 +1295,12 @@ fn serve_http(port: u16, config: IngestConfig) -> Result<()> {
     crate::web::set_serving();
     // Only the process that owns the port retries deliveries, so two never race over a bundle.
     if config.route_opencode {
-        crate::delivery::spawn_retries(config.captures_dir(), config.hooks.forward, mark_sent);
+        let retries = config.clone();
+        crate::delivery::spawn_retries(
+            move || retries.captures_dir(),
+            config.hooks.forward,
+            mark_sent,
+        );
     }
     let connections = crate::ingest_http::Connections::default();
     for stream in listener.incoming().flatten() {
