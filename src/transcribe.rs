@@ -167,7 +167,26 @@ pub(crate) fn fix_names(transcript: &mut TranscriptData) {
     for segment in &mut transcript.segments {
         segment.text = fix_names_in(&segment.text);
     }
-    for word in &mut transcript.words {
+    // Some engines give each part of “G & G” a separate timestamp.
+    let words = &mut transcript.words;
+    let mut i = 0;
+    while i + 2 < words.len() {
+        if words[i + 1].text.trim() == "&" {
+            let phrase = format!(
+                "{} & {}",
+                words[i].text.trim_end(),
+                words[i + 2].text.trim_start()
+            );
+            let fixed = fix_names_in(&phrase);
+            if fixed != phrase && !fixed.contains(" & ") {
+                words[i].text = fixed;
+                words[i].t1 = words[i + 2].t1;
+                words.drain(i + 1..=i + 2);
+            }
+        }
+        i += 1;
+    }
+    for word in words {
         word.text = fix_names_in(&word.text);
     }
 }
@@ -322,6 +341,25 @@ mod tests {
             source: source.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn split_name_keeps_its_full_time_and_punctuation() {
+        let mut transcript = named("apple");
+        transcript.words = ["g", "&", "G,", "AG", "&", "G"]
+            .into_iter()
+            .enumerate()
+            .map(|(t, text)| crate::model::WordTiming {
+                t0: t as u64,
+                t1: t as u64 + 1,
+                text: text.into(),
+            })
+            .collect();
+        fix_names(&mut transcript);
+        assert_eq!(transcript.words.len(), 4);
+        assert_eq!(transcript.words[0].text, "GNG,");
+        assert_eq!((transcript.words[0].t0, transcript.words[0].t1), (0, 3));
+        assert_eq!(transcript.words[1].text, "AG");
     }
 
     #[test]
