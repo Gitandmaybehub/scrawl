@@ -968,6 +968,23 @@ pub const HEAVY_MEDIA: [&str; 5] = [
 /// Present in a copied bundle while its heavy media is still arriving.
 pub const MEDIA_PENDING: &str = ".media-pending";
 
+// Check every expected entry before replacing anything, even if tar accepts an empty stream.
+fn install_media_command(staging_q: &str, bundle_q: &str, heavy: &[String]) -> String {
+    let mut command =
+        format!("rm -rf {staging_q} && mkdir -p {staging_q} && tar -C {staging_q} -xf -");
+    for path in heavy {
+        command.push_str(&format!(" && test -e {staging_q}/{}", shell_quote(path)));
+    }
+    for path in heavy {
+        let file = shell_quote(path.rsplit('/').next().unwrap());
+        command.push_str(&format!(
+            " && rm -rf {bundle_q}/{file} && mv {staging_q}/{} {bundle_q}/",
+            shell_quote(path)
+        ));
+    }
+    format!("{command} && rm -rf {staging_q} && rm -f {bundle_q}/{MEDIA_PENDING}")
+}
+
 /// Copies a bundle to the same path on `host`, so the agent there can open its files.
 /// Syncs the contact sheet, keyframe PNGs, manifest, and summary synchronously so the session
 /// can be queued immediately, then streams heavy media (`recording.mp4`/`.mov`, `frames-full`)
@@ -1013,9 +1030,13 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
             "mkdir -p {parent_q} && tar -C {parent_q} -xf -{mark_pending}"
         ))
         .stdin(tar.stdout.take().context("No tar output")?)
-        .output()
-        .context("Could not start ssh")?;
-    let _ = tar.wait();
+        .output();
+    let archived = tar.wait()?;
+    let output = output.context("Could not start ssh")?;
+    ensure!(
+        archived.success(),
+        "Archiving the bundle failed: {archived}"
+    );
     ensure!(
         output.status.success(),
         "Copying the bundle to {host} failed: {}",
@@ -1032,18 +1053,14 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
                 .join(format!(".{name_str}.incoming"))
                 .to_string_lossy(),
         );
-        let remote = format!(
-            "rm -rf {staging_q} && mkdir -p {staging_q} && tar -C {staging_q} -xf - && \
-             for f in {staging_q}/*/*; do rm -rf {bundle_q}/\"$(basename \"$f\")\" && mv \"$f\" {bundle_q}/; done; \
-             rm -rf {staging_q} {bundle_q}/{MEDIA_PENDING}"
-        );
+        let remote = install_media_command(&staging_q, &bundle_q, &heavy);
         // Held until the media lands, so the iPhone video isn't re-encoded or cleaned up under
         // the copy (see `retention`).
         let sending = bundle_dir.join(crate::retention::MEDIA_SENDING);
         let _ = fs::write(&sending, host);
         std::thread::spawn(move || {
             let _done = RemoveOnDrop(sending);
-            let Ok(mut bg_tar) = Command::new(system_tool("tar"))
+            let mut bg_tar = match Command::new(system_tool("tar"))
                 .arg("-C")
                 .arg(&parent_owned)
                 .arg("-cf")
@@ -1052,18 +1069,27 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
-            else {
-                return;
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    crate::capture::scrawl_log(format!("media archive failed to start: {err}"));
+                    return;
+                }
             };
-            if let Some(stdout) = bg_tar.stdout.take() {
-                let _ = ssh(&host_owned)
-                    .arg(remote)
-                    .stdin(stdout)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            let sent = ssh(&host_owned)
+                .arg(remote)
+                .stdin(bg_tar.stdout.take().expect("piped tar output"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let archived = bg_tar.wait();
+            if !sent.as_ref().is_ok_and(|s| s.success())
+                || !archived.as_ref().is_ok_and(|s| s.success())
+            {
+                crate::capture::scrawl_log(format!(
+                    "media copy failed: tar={archived:?}, ssh={sent:?}"
+                ));
             }
-            let _ = bg_tar.wait();
         });
     }
     Ok(())
@@ -1732,6 +1758,38 @@ fn existing_keyframes(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn media_marker_survives_failed_extraction_and_clears_after_install() {
+        let fixture = Fixture::new();
+        let bundle = fixture.0.join("demo.scrawl");
+        fs::create_dir(&bundle).unwrap();
+        let marker = bundle.join(MEDIA_PENDING);
+        fs::write(&marker, b"").unwrap();
+        let command = install_media_command(
+            "'stage dir'",
+            "demo.scrawl",
+            &["demo.scrawl/audio.wav".into()],
+        );
+        let run = |input: &str| {
+            Command::new("/bin/sh")
+                .current_dir(&fixture.0)
+                .arg("-c")
+                .arg(format!("{input} | ( {command} )"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!run("printf invalid"));
+        assert!(marker.exists());
+        fs::create_dir_all(fixture.0.join("source/demo.scrawl")).unwrap();
+        fs::write(fixture.0.join("source/demo.scrawl/audio.wav"), b"audio").unwrap();
+        assert!(run("tar -C source -cf - demo.scrawl/audio.wav"));
+        assert!(!marker.exists());
+        assert_eq!(fs::read(bundle.join("audio.wav")).unwrap(), b"audio");
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
