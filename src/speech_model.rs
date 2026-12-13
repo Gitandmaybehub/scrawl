@@ -348,7 +348,19 @@ pub fn transcribe_pending(captures: &Path) {
 }
 
 fn transcribe_one(dir: &Path) {
-    match transcribe_again(dir) {
+    transcribe_one_with(dir, transcribe_again);
+}
+
+fn transcribe_one_with(dir: &Path, mut attempt: impl FnMut(&Path) -> Result<bool>) {
+    // Retry once on the background worker. A broken bundle must not loop forever.
+    let result = attempt(dir).or_else(|error| {
+        if !dir.join(PENDING).is_file() {
+            return Err(error);
+        }
+        crate::capture::scrawl_log(format!("transcription failed, retrying once: {error:#}"));
+        attempt(dir)
+    });
+    match result {
         Ok(done) => crate::capture::scrawl_log(format!(
             "transcribed again {}: {}",
             dir.display(),
@@ -410,6 +422,32 @@ fn transcribe_again_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_transcript_errors_get_one_more_pass() {
+        let dir = std::env::temp_dir().join(crate::make_bundle_id());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join(PENDING);
+        std::fs::write(&marker, b"").unwrap();
+        let mut attempts = 0;
+        transcribe_one_with(&dir, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("helper unavailable");
+            }
+            Ok(false) // Model still downloading, so the next ready pass should pick it up.
+        });
+        assert_eq!(attempts, 2);
+        assert!(marker.is_file());
+        attempts = 0;
+        transcribe_one_with(&dir, |_| {
+            attempts += 1;
+            anyhow::bail!("no audio")
+        });
+        assert_eq!(attempts, 2);
+        assert!(!marker.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// A bundle saved before the speech model arrived gets "GNG", not "G&G", when it is
     /// transcribed again, the same as a capture transcribed at once.
