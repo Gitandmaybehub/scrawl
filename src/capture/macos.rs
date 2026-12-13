@@ -2079,7 +2079,6 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
     let mut prev_shift_ink = false;
     let mut await_shift_release = false;
     let mut pen_press: Option<(f64, f64)> = None;
-    let mut prev_mod_mask = 0_u8;
     let mut prev_buttons = [false; 2];
     let mut last_tap_check: Option<Instant> = None;
     loop {
@@ -2100,15 +2099,6 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         } else if cmd || ctrl || alt {
             await_shift_release = true;
         }
-        let mod_mask =
-            (u8::from(cmd) << 3) | (u8::from(ctrl) << 2) | (u8::from(alt) << 1) | u8::from(shift);
-        if mod_mask != prev_mod_mask {
-            scrawl_log(format!(
-                "hid_poller: cmd={cmd} ctrl={ctrl} alt={alt} shift={shift}"
-            ));
-            prev_mod_mask = mod_mask;
-        }
-
         let buttons = unsafe {
             [
                 CGEventSourceButtonState(1, 0) || CGEventSourceButtonState(0, 0),
