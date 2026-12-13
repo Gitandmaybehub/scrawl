@@ -878,31 +878,26 @@ pub fn set_config_value_in(path: &Path, key: &str, value: serde_json::Value) -> 
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut body = serde_json::to_vec_pretty(&config)?;
-    body.push(b'\n');
+    use std::io::Write as _;
+    // Remove the legacy shared temporary file, but never open it for writing.
+    let _ = fs::remove_file(path.with_extension("json.tmp"));
+    let tmp = path.with_extension(format!("{}.tmp", crate::make_bundle_id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        // A fresh inode created 0600 (a leftover temp file is removed first), so the token is
-        // never written into a file other accounts can read, not even for a moment.
-        let _ = fs::remove_file(&tmp);
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("Could not write {}", tmp.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(&body)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp, body)?;
-    }
-    fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("Could not create {}", tmp.display()))?;
+    let cleanup = RemoveOnDrop(tmp);
+    serde_json::to_writer_pretty(&mut file, &config)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&cleanup.0, path).with_context(|| format!("Could not write {}", path.display()))
 }
 
 /// Bundle IDs whose `Documents/Scrawl` (and legacy `Documents/Tether`) container the USB watcher
@@ -1997,6 +1992,15 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn failed_setting_rename_leaves_no_temporary_copy() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::create_dir(&path).unwrap();
+        assert!(set_config_value_in(&path, "autoSend", false.into()).is_err());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }
 
     #[test]
