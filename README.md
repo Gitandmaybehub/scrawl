@@ -2,7 +2,7 @@
 
 Show an agent a problem instead of describing it.
 
-> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start. The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
+> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
 
 Press a shortcut (`⌥⇧S`) and Scrawl starts recording the screen. Talk, click around, draw on it, and press `⌥⇧S` again to finish. Scrawl records the screen, your voice, and your marks, then packs them into a compact bundle: a contact sheet of annotated keyframes (`contact-sheet.png`), individual full-resolution keyframes (`frames/frame-XX.png`), a time-aligned transcript and interaction timeline (`summary.md`), and a structured manifest (`scrawl.json`).
 
@@ -561,7 +561,7 @@ The endpoint rejects bodies over 95 MB, so HTTPS recordings are smaller and capp
 
 | Capture | Video | Audio | Per second | Cap | At the cap |
 | --- | --- | --- | --- | --- | --- |
-| `.appFrames` to a Mac | 6 Mbps | 96 kbps | ≈ 0.76 MB | none | — |
+| `.appFrames` to a Mac | 6 Mbps | 96 kbps | ≈ 0.76 MB | none | none |
 | `.appFrames` to HTTPS | 3 Mbps | 96 kbps | ≈ 0.39 MB | 3:00 | ≈ 70 MB |
 | `.replayKit` to HTTPS | not settable (est. 8–12 Mbps) | | ≈ 1–1.5 MB | 0:45 | ≈ 45–68 MB |
 
