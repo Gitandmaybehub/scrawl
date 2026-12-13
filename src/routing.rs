@@ -145,7 +145,10 @@ pub fn browser_kind(bundle_id: &str) -> Option<Browser> {
 }
 
 fn safe_bundle_id(id: &str) -> bool {
-    !id.is_empty()
+    // Chrome app shims have no scriptable tabs. Keep browser_kind unchanged for routing.
+    !id.to_ascii_lowercase()
+        .starts_with("com.google.chrome.app.")
+        && !id.is_empty()
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
@@ -657,6 +660,8 @@ mod tests {
         assert_eq!(browser_kind("com.apple.Safari"), Some(Browser::Safari));
         assert_eq!(browser_kind("com.mitchellh.ghostty"), None);
         assert_eq!(browser_kind("com.google.Chromecast"), None);
+        assert!(!safe_bundle_id("com.google.Chrome.app.example"));
+        assert!(safe_bundle_id("com.google.Chrome.canary"));
     }
 
     #[test]
