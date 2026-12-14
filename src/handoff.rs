@@ -878,16 +878,26 @@ pub fn set_config_value_in(path: &Path, key: &str, value: serde_json::Value) -> 
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut body = serde_json::to_vec_pretty(&config)?;
-    body.push(b'\n');
-    fs::write(&tmp, body)?;
+    use std::io::Write as _;
+    // Remove the legacy shared temporary file, but never open it for writing.
+    let _ = fs::remove_file(path.with_extension("json.tmp"));
+    let tmp = path.with_extension(format!("{}.tmp", crate::make_bundle_id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("Could not create {}", tmp.display()))?;
+    let cleanup = RemoveOnDrop(tmp);
+    serde_json::to_writer_pretty(&mut file, &config)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&cleanup.0, path).with_context(|| format!("Could not write {}", path.display()))
 }
 
 /// Bundle IDs whose `Documents/Scrawl` (and legacy `Documents/Tether`) container the USB watcher
@@ -958,6 +968,23 @@ pub const HEAVY_MEDIA: [&str; 5] = [
 /// Present in a copied bundle while its heavy media is still arriving.
 pub const MEDIA_PENDING: &str = ".media-pending";
 
+// Check every expected entry before replacing anything, even if tar accepts an empty stream.
+fn install_media_command(staging_q: &str, bundle_q: &str, heavy: &[String]) -> String {
+    let mut command =
+        format!("rm -rf {staging_q} && mkdir -p {staging_q} && tar -C {staging_q} -xf -");
+    for path in heavy {
+        command.push_str(&format!(" && test -e {staging_q}/{}", shell_quote(path)));
+    }
+    for path in heavy {
+        let file = shell_quote(path.rsplit('/').next().unwrap());
+        command.push_str(&format!(
+            " && rm -rf {bundle_q}/{file} && mv {staging_q}/{} {bundle_q}/",
+            shell_quote(path)
+        ));
+    }
+    format!("{command} && rm -rf {staging_q} && rm -f {bundle_q}/{MEDIA_PENDING}")
+}
+
 /// Copies a bundle to the same path on `host`, so the agent there can open its files.
 /// Syncs the contact sheet, keyframe PNGs, manifest, and summary synchronously so the session
 /// can be queued immediately, then streams heavy media (`recording.mp4`/`.mov`, `frames-full`)
@@ -1003,9 +1030,13 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
             "mkdir -p {parent_q} && tar -C {parent_q} -xf -{mark_pending}"
         ))
         .stdin(tar.stdout.take().context("No tar output")?)
-        .output()
-        .context("Could not start ssh")?;
-    let _ = tar.wait();
+        .output();
+    let archived = tar.wait()?;
+    let output = output.context("Could not start ssh")?;
+    ensure!(
+        archived.success(),
+        "Archiving the bundle failed: {archived}"
+    );
     ensure!(
         output.status.success(),
         "Copying the bundle to {host} failed: {}",
@@ -1022,18 +1053,14 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
                 .join(format!(".{name_str}.incoming"))
                 .to_string_lossy(),
         );
-        let remote = format!(
-            "rm -rf {staging_q} && mkdir -p {staging_q} && tar -C {staging_q} -xf - && \
-             for f in {staging_q}/*/*; do rm -rf {bundle_q}/\"$(basename \"$f\")\" && mv \"$f\" {bundle_q}/; done; \
-             rm -rf {staging_q} {bundle_q}/{MEDIA_PENDING}"
-        );
+        let remote = install_media_command(&staging_q, &bundle_q, &heavy);
         // Held until the media lands, so the iPhone video isn't re-encoded or cleaned up under
         // the copy (see `retention`).
         let sending = bundle_dir.join(crate::retention::MEDIA_SENDING);
         let _ = fs::write(&sending, host);
         std::thread::spawn(move || {
             let _done = RemoveOnDrop(sending);
-            let Ok(mut bg_tar) = Command::new(system_tool("tar"))
+            let mut bg_tar = match Command::new(system_tool("tar"))
                 .arg("-C")
                 .arg(&parent_owned)
                 .arg("-cf")
@@ -1042,18 +1069,27 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
-            else {
-                return;
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    crate::capture::scrawl_log(format!("media archive failed to start: {err}"));
+                    return;
+                }
             };
-            if let Some(stdout) = bg_tar.stdout.take() {
-                let _ = ssh(&host_owned)
-                    .arg(remote)
-                    .stdin(stdout)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            let sent = ssh(&host_owned)
+                .arg(remote)
+                .stdin(bg_tar.stdout.take().expect("piped tar output"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let archived = bg_tar.wait();
+            if !sent.as_ref().is_ok_and(|s| s.success())
+                || !archived.as_ref().is_ok_and(|s| s.success())
+            {
+                crate::capture::scrawl_log(format!(
+                    "media copy failed: tar={archived:?}, ssh={sent:?}"
+                ));
             }
-            let _ = bg_tar.wait();
         });
     }
     Ok(())
@@ -1723,6 +1759,38 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[cfg(unix)]
+    #[test]
+    fn media_marker_survives_failed_extraction_and_clears_after_install() {
+        let fixture = Fixture::new();
+        let bundle = fixture.0.join("demo.scrawl");
+        fs::create_dir(&bundle).unwrap();
+        let marker = bundle.join(MEDIA_PENDING);
+        fs::write(&marker, b"").unwrap();
+        let command = install_media_command(
+            "'stage dir'",
+            "demo.scrawl",
+            &["demo.scrawl/audio.wav".into()],
+        );
+        let run = |input: &str| {
+            Command::new("/bin/sh")
+                .current_dir(&fixture.0)
+                .arg("-c")
+                .arg(format!("{input} | ( {command} )"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!run("printf invalid"));
+        assert!(marker.exists());
+        fs::create_dir_all(fixture.0.join("source/demo.scrawl")).unwrap();
+        fs::write(fixture.0.join("source/demo.scrawl/audio.wav"), b"audio").unwrap();
+        assert!(run("tar -C source -cf - demo.scrawl/audio.wav"));
+        assert!(!marker.exists());
+        assert_eq!(fs::read(bundle.join("audio.wav")).unwrap(), b"audio");
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -1942,6 +2010,55 @@ mod tests {
             load_config_from(&config_path).ingest_token.as_deref(),
             Some(token.as_str())
         );
+    }
+
+    /// Saving a setting rewrites the whole config, token included, through `config.json.tmp`.
+    /// That temp file is a fresh `0600` file, so a leftover readable one (or a reader holding it
+    /// open) never sees the token.
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_setting_never_writes_the_token_into_a_readable_temp_file() {
+        use std::io::{Read as _, Seek as _};
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::write(&path, br#"{"ingestToken":"secret-token-for-test"}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, b"").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        // A reader that opened the leftover temp file while it was still 0644.
+        let mut held = fs::File::open(&tmp).unwrap();
+
+        set_config_value_in(&path, "autoSend", serde_json::Value::Bool(false)).unwrap();
+
+        let mut seen = String::new();
+        held.rewind().unwrap();
+        held.read_to_string(&mut seen).unwrap();
+        assert!(
+            !seen.contains("secret-token-for-test"),
+            "held descriptor saw the token"
+        );
+        assert!(!tmp.exists());
+        let config = load_config_from(&path);
+        assert_eq!(
+            config.ingest_token.as_deref(),
+            Some("secret-token-for-test")
+        );
+        assert_eq!(config.auto_send, Some(false));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn failed_setting_rename_leaves_no_temporary_copy() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::create_dir(&path).unwrap();
+        assert!(set_config_value_in(&path, "autoSend", false.into()).is_err());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
     }
 
     #[test]

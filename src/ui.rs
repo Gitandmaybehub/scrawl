@@ -2848,9 +2848,6 @@ impl ScrawlCoordinator {
                                     None,
                                 )
                             });
-                            if let Err(error) = &finalized {
-                                scrawl_log(format!("iPhone capture failed: {error:#}"));
-                            }
                             let duration_ms =
                                 finalized.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
                             return (finalized, duration_ms);
@@ -2867,7 +2864,13 @@ impl ScrawlCoordinator {
                                 .map(crate::windows::WindowLogger::stop)
                                 .unwrap_or_default()
                         });
-                        let audio = audio_recorder.and_then(|r| r.stop().ok());
+                        let audio = audio_recorder.and_then(|r| {
+                            r.stop()
+                                .inspect_err(|err| {
+                                    scrawl_log(format!("audio stop failed: {err:#}"))
+                                })
+                                .ok()
+                        });
                         (
                             screen_handle.join().unwrap(),
                             audio,
@@ -2897,20 +2900,31 @@ impl ScrawlCoordinator {
             let routed = entity
                 .update(cx, |coord, cx| {
                     let (finalized, duration_ms) = result;
-                    let mut frame_count = 1;
                     let mut routed = None;
                     coord.completed_dir = None;
-                    if let Ok((dir, bundle, _)) = finalized {
-                        frame_count = bundle.keyframes.len();
-                        let _ = crate::handoff::copy_bundle_to_clipboard(&dir);
-                        coord.completed_dir = Some(dir.clone());
-                        coord.last_local_capture_ms = crate::now_epoch_ms();
-                        if route.is_some() || look.is_some() {
-                            coord.routing = Some(dir.clone());
-                            routed = Some((dir.clone(), look.is_some().then(|| bundle.clone())));
+                    let (dir, bundle, _) = match finalized {
+                        Ok(capture) => capture,
+                        Err(error) => {
+                            scrawl_log(format!(
+                                "{} capture failed: {error:#}",
+                                if screen { "Screen" } else { "iPhone" }
+                            ));
+                            coord.dismiss_island(cx);
+                            return None;
                         }
-                        coord.set_review_bundle((dir, bundle), coord.completed_note.clone());
+                    };
+                    let frame_count = bundle.keyframes.len();
+                    if let Err(error) = crate::handoff::copy_bundle_to_clipboard(&dir) {
+                        scrawl_log(format!("copy capture failed: {error:#}"));
+                        coord.completed_note = Some("Saved".into());
                     }
+                    coord.completed_dir = Some(dir.clone());
+                    coord.last_local_capture_ms = crate::now_epoch_ms();
+                    if route.is_some() || look.is_some() {
+                        coord.routing = Some(dir.clone());
+                        routed = Some((dir.clone(), look.is_some().then(|| bundle.clone())));
+                    }
+                    coord.set_review_bundle((dir, bundle), coord.completed_note.clone());
                     coord.set_island_phase(IslandPhase::Completed {
                         finished_at: Instant::now(),
                         frame_count,
