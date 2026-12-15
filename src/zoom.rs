@@ -189,8 +189,22 @@ fn said_between(bundle: &ScrawlBundle, from: u64, to: u64) -> String {
         .join(" ")
 }
 
-/// The auto-crop of the keyframe nearest `t` (keyframe crops meet halfway between keyframes).
+/// While the pen is down, follow its own crop, even when two drawings
+/// share a video sample. Otherwise use the nearest keyframe.
 fn crop_at(bundle: &ScrawlBundle, t: u64) -> Option<crate::autocrop::Rect> {
+    if let Some(frame) = bundle
+        .marks
+        .iter()
+        .find(|m| !m.strokes.is_empty() && m.t0 <= t && t <= m.t1)
+        .and_then(|m| {
+            bundle
+                .keyframes
+                .iter()
+                .position(|k| crate::sketch::mark_on_keyframe(m, k))
+        })
+    {
+        return crop_of(bundle, frame);
+    }
     let (k, _) = bundle
         .keyframes
         .iter()
@@ -310,8 +324,14 @@ pub fn zoom(
             mark_id: mark.filter(|e| t >= e.mark.t0).map(|e| e.mark.id.clone()),
             cursor: None,
         };
-        let view =
-            crate::autocrop::crop_view(rect, &keyframe, &bundle.strokes, &bundle.marks, &events);
+        // Before the chosen drawing starts, a normal time-based lookup
+        // would bring back the preceding drawing's lingering ink.
+        let strokes = if mark.is_some() && keyframe.mark_id.is_none() {
+            &[][..]
+        } else {
+            &bundle.strokes[..]
+        };
+        let view = crate::autocrop::crop_view(rect, &keyframe, strokes, &bundle.marks, &events);
         crate::render::annotate_keyframe_in_place(
             frame,
             &view.keyframe,
@@ -363,6 +383,55 @@ mod tests {
             ..Default::default()
         };
         bundle
+    }
+
+    #[test]
+    fn a_shared_video_sample_uses_the_active_drawings_crop() {
+        use crate::model::{AutocropInfo, KeyframeCrop, Stroke};
+        let mut b = bundle_with_words(&[]);
+        let mut crops = Vec::new();
+        for (i, x) in [1_000, 8_000].into_iter().enumerate() {
+            let t0 = 100 + i as u64 * 300;
+            b.strokes.push(Stroke {
+                t0,
+                t1: t0 + 100,
+                fw: 100,
+                fh: 100,
+                on: None,
+                pin: None,
+                laser: false,
+                pts: vec![x, 5000, 0, x + 500, 5000, 100],
+            });
+            crops.push(KeyframeCrop {
+                index: i + 1,
+                x: 5.0 * i as f64,
+                y: 0.0,
+                width: 5.0,
+                height: 10.0,
+                kind: crate::autocrop::CropKind::Focus,
+                reason: String::new(),
+                apps: vec![],
+            });
+        }
+        b.autocrop = Some(AutocropInfo {
+            crops,
+            ..Default::default()
+        });
+        b.marks = crate::sketch::marks_of(&b.strokes);
+        let sample = crate::model::RgbaFrame::new(300, 1, 1, vec![0; 4]);
+        b.keyframes = crate::keyframes::select_keyframes(
+            &[sample],
+            &b.strokes,
+            &mut b.marks,
+            &[],
+            &b.transcript,
+            2,
+        )
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+        assert_eq!(crop_at(&b, 150), Some([0.0, 0.0, 0.5, 1.0]));
+        assert_eq!(crop_at(&b, 450), Some([0.5, 0.0, 1.0, 1.0]));
     }
 
     #[test]
