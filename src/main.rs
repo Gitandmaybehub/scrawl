@@ -628,27 +628,33 @@ fn merge_full_keyframes(
 ) -> (Vec<(model::Keyframe, RgbaFrame)>, usize) {
     let mut pool: Vec<Option<RgbaFrame>> = full.into_iter().map(Some).collect();
     let mut matched = 0;
-    let merged = selected
-        .into_iter()
-        .map(|(key, fallback)| {
-            let best = pool
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, f)| f.as_ref().map(|frame| (idx, frame.t_ms.abs_diff(key.t))))
-                .filter(|&(_, diff)| diff <= 250)
-                .min_by_key(|&(_, diff)| diff)
-                .map(|(idx, _)| idx);
-            if let Some(idx) = best
-                && let Some(mut full_frame) = pool[idx].take()
-            {
-                full_frame.t_ms = key.t;
-                matched += 1;
-                (key, full_frame)
+    let mut merged = Vec::with_capacity(selected.len());
+    let mut requests = selected.into_iter().peekable();
+    while let Some((key, fallback)) = requests.next() {
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, f)| f.as_ref().map(|frame| (idx, frame.t_ms.abs_diff(key.t))))
+            .filter(|&(_, diff)| diff <= 250)
+            .min_by_key(|&(_, diff)| diff)
+            .map(|(idx, _)| idx);
+        // A decoder may return only one copy of a repeated timestamp.
+        // Duplicate the clean background before painting either drawing.
+        let decoded = best.and_then(|idx| {
+            if requests.peek().is_some_and(|(next, _)| next.t == key.t) {
+                pool[idx].clone()
             } else {
-                (key, fallback)
+                pool[idx].take()
             }
-        })
-        .collect();
+        });
+        if let Some(mut frame) = decoded {
+            frame.t_ms = key.t;
+            matched += 1;
+            merged.push((key, frame));
+        } else {
+            merged.push((key, fallback));
+        }
+    }
     (merged, matched)
 }
 
@@ -665,6 +671,7 @@ pub struct StageTimings {
 /// Pre-rendered keyframe visuals and encoded PNGs computed while transcription is running.
 pub struct PreparedVisuals {
     pub keyframes: Vec<model::Keyframe>,
+    mark_frames: Vec<Option<String>>,
     pub autocrop: Option<model::AutocropInfo>,
     pub contact_sheet_png: Vec<u8>,
     pub frame_pngs: Vec<(String, Vec<u8>)>,
@@ -752,6 +759,7 @@ pub fn prepare_visuals(
     };
     Some(PreparedVisuals {
         keyframes,
+        mark_frames: marks.iter().map(|m| m.frame.clone()).collect(),
         autocrop,
         contact_sheet_png,
         frame_pngs,
@@ -914,7 +922,7 @@ pub fn finalize_capture_bundle(
             && !frames.is_empty()
         {
             let mut preview_marks = marks_of(&strokes);
-            let budget = keyframe_budget(duration_ms);
+            let budget = keyframe_budget(duration_ms, preview_marks.len());
             let preview = select_keyframes(
                 &frames,
                 &strokes,
@@ -923,7 +931,8 @@ pub fn finalize_capture_bundle(
                 &TranscriptData::default(),
                 budget,
             );
-            // Marks alone filled the budget, so speech can't change the selection.
+            // When ink alone fills the sheet, favour releasing the decoded
+            // frames. A changed selection can decode them again.
             let marks_fill = preview.len() == budget
                 && preview
                     .iter()
@@ -1110,17 +1119,19 @@ pub fn build_bundle_from_parts(
     }
     let bench = std::env::var_os("SCRAWL_BENCH").is_some();
     let started = std::time::Instant::now();
+    let budget = keyframe_budget(duration_ms, marks.len());
     let selected = select_keyframes(
         &frames,
         &strokes,
         &mut marks,
         &events,
         &transcript,
-        keyframe_budget(duration_ms),
+        budget,
     );
     let select_only_at = std::time::Instant::now();
     let matches_prepared = extras.prepared.as_ref().is_some_and(|prep| {
         prep.keyframes.len() == selected.len()
+            && prep.mark_frames.iter().eq(marks.iter().map(|m| &m.frame))
             && prep.keyframes.iter().zip(&selected).all(|(a, (b, _))| {
                 a.index == b.index
                     && a.t == b.t
@@ -2493,5 +2504,16 @@ mod tests {
         assert_eq!(merged[1].1.t_ms, 2_000);
         assert_eq!(merged[2].1.width, 160);
         assert_eq!(merged[2].1.t_ms, 3_000);
+
+        let selected = vec![
+            (kf(1, 500), small(500)),
+            (kf(2, 500), small(500)),
+            (kf(3, 700), small(700)),
+        ];
+        let (mut merged, matched) = merge_full_keyframes(selected, vec![large(500), large(700)]);
+        assert_eq!(matched, 3);
+        merged[0].1.rgba[0] = 0;
+        assert_eq!(merged[1].1.rgba[0], 200);
+        assert_eq!(merged[2].1.t_ms, 700);
     }
 }

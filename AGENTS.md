@@ -4,11 +4,12 @@ Scrawl is the human-to-agent half of a feedback loop: the agent builds, the huma
 
 ## About this fork (`Gitandmaybehub/scrawl`)
 
-This repository is Christian's fork of upstream `kitlangton/scrawl`. Custom merged changes on `main` (as of 2026-12-13):
+This repository is Christian's fork of upstream `kitlangton/scrawl`. Fork changes include the following.
 
 - **PR #1 (`fix/pen-under-remote-desktop`)**: adds a macOS mouse pen that works over Chrome Remote Desktop, draws smooth curves through sparse remote-desktop points, treats a left double click as a click, and writes the sign-in token file private from the start.
 - **PR #2**: updates `README.md` with fork notes explaining the mouse pen and source build.
 - **PR #3 (`fix/gng-spelling`)**: updates transcripts to write `GNG` where speech models hear `G&G`.
+- New captures **pair each drawing with the words spoken during it**, even on an unchanged screen. Quick connected strokes can form a single mark. Keep the pre-render, final selection and later transcription aligned. See `docs/keyframes-and-text.md` for the 12-picture limit and how to read shared pictures.
 
 The sections below come from upstream `kitlangton/scrawl` and describe the core architecture.
 

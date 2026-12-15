@@ -465,6 +465,7 @@ pub fn build_movie_bundle(
         .map(|m| m.t1)
         .chain(capture.flags.iter().copied())
         .collect();
+    let mark_count = mark_times.len();
     mark_times.sort_unstable();
     mark_times.dedup();
     let ((transcript, audio_ms, transcribe_ms, audio_err), joined) =
@@ -484,7 +485,7 @@ pub fn build_movie_bundle(
                 }
                 let every = (probe.duration_ms / MAX_CANDIDATES).max(250);
                 let t0 = Instant::now();
-                let budget = crate::model::keyframe_budget(probe.duration_ms);
+                let budget = crate::model::keyframe_budget(probe.duration_ms, mark_count);
                 // With a mark for every slot, only the frames under the marks are needed, unless
                 // marks on one screen share a keyframe and leave slots for other moments.
                 if mark_times.len() >= budget {

@@ -379,11 +379,21 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
-    let times: Vec<u64> = bundle.keyframes.iter().map(|k| k.t).collect();
-    let said = crate::keyframes::said_per_keyframe(&times, &[], &transcript);
-    for (frame, said) in bundle.keyframes.iter_mut().zip(said) {
-        frame.said = said;
-    }
+    let anchors: Vec<_> = bundle
+        .keyframes
+        .iter()
+        .map(|k| {
+            crate::agent_context::click_anchor(k, &bundle.events)
+                .unwrap_or(k.t)
+                .min(k.t)
+        })
+        .collect();
+    crate::keyframes::align_transcript(
+        bundle.keyframes.iter_mut(),
+        &bundle.marks,
+        &anchors,
+        &transcript,
+    );
     bundle.transcript = transcript;
     std::fs::write(
         dir.join("scrawl.json"),

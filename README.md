@@ -2,6 +2,8 @@
 
 Show an agent a problem instead of describing it.
 
+**Drawings and speech in this fork.** Circle one thing, talk about it, then draw on another part of the same screen. Scrawl saves separate numbered pictures and puts the words you said with each one. Quick, nearby strokes such as an arrow and its head can stay together. Choose **Open Latest Capture** and then **Keyframes** to read the words under each picture, or paste as usual. Existing captures stay as recorded. Use `scrawl reprocess` with a new output folder to rebuild one while its video and audio are available.
+
 > **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
 
 Press a shortcut (`⌥⇧S`) and Scrawl starts recording the screen. Talk, click around, draw on it, and press `⌥⇧S` again to finish. Scrawl records the screen, your voice, and your marks, then packs them into a compact bundle: a contact sheet of annotated keyframes (`contact-sheet.png`), individual full-resolution keyframes (`frames/frame-XX.png`), a time-aligned transcript and interaction timeline (`summary.md`), and a structured manifest (`scrawl.json`).
@@ -329,7 +331,8 @@ The bundle then has:
 - `autocrop` in `scrawl.json`: each keyframe's crop in points, its kind and reason, and the
   changed regions that fed it.
 
-`scrawl zoom` crops its cells like the nearest keyframe (`--full` for the whole screen).
+`scrawl zoom` follows the active drawing while the pen is down. At other times it uses the
+nearest keyframe's crop. Use `--full` for the whole screen.
 `scrawl reprocess <bundle> --out <dir>` re-runs it on an existing Screen capture from its video.
 To turn it off, or change a setting, use `~/.config/scrawl/config.json`:
 
@@ -691,9 +694,11 @@ Dictation's on-device model has to be on the Mac (System Settings › Keyboard �
 never falls back to Apple's servers. Both report when every word was spoken. The word timings
 drive two things:
 
-- **Text per keyframe.** Each keyframe's text runs from the start of the clause in progress when
-  its moment began (the action, the transition, or the spoken cue) until the next keyframe, so the
-  transcript is split at sentence and clause boundaries, in order, with nothing repeated or lost.
+- **Text per keyframe.** Scrawl uses the start and end of each drawing to divide the speech.
+  It prefers a phrase break between drawings. During continuous speech it uses the word times.
+  Other actions keep their clause. Each word appears once, in order. A sheet can hold up to
+  12 pictures. If drawings must share a picture, the paste separates their timed words by
+  drawing number. Use `scrawl zoom --mark` to isolate one.
 - **Spoken cues.** Saying "now", "here", "look", or "watch" is a deliberate cue: if the screen
   changes around the word, that settled view becomes a keyframe; otherwise the frame as you said it.
   A cue only cuts a keyframe if its image differs from every keyframe already chosen, so talking
