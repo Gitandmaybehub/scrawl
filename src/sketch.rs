@@ -305,15 +305,35 @@ fn arrow_tip(points: &[[f32; 2]], big: f32) -> Option<usize> {
     (head && left.min(right) > 0.3 * left.max(right)).then_some(tip)
 }
 
+/// Keep the parts of a drawing together (e.g. an arrowhead and shaft), but a
+/// jump to a new target or a finished loop starts a new drawing even mid-sentence.
+fn continues_drawing(prev: &Ink, next: &Ink) -> bool {
+    if matches!(prev.shape, Shape::Circle | Shape::Arrow | Shape::Pin)
+        || matches!(next.shape, Shape::Circle | Shape::Arrow | Shape::Pin)
+    {
+        return false;
+    }
+    let [left, top, right, bottom] = prev.region;
+    let [x0, y0, x1, y1] = next.region;
+    const NEAR: f32 = 0.03;
+    x0 <= right + NEAR && x1 >= left - NEAR && y0 <= bottom + NEAR && y1 >= top - NEAR
+}
+
 pub fn marks_of(strokes: &[Stroke]) -> Vec<Mark> {
+    // The display's ink linger time is too long for deciding whether two
+    // strokes are parts of one drawing. This is measured from pen-up to pen-down.
+    const JOIN_MS: u64 = 500;
+    let inks: Vec<_> = strokes
+        .iter()
+        .map(|s| (!s.laser).then(|| ink_of(s)))
+        .collect();
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, stroke) in strokes.iter().enumerate().filter(|(_, s)| !s.laser) {
         if let Some(group) = groups.last_mut() {
-            let prev = &strokes[*group.last().unwrap()];
-            if prev.pin.is_none()
-                && stroke.pin.is_none()
-                && stroke.t0.saturating_sub(prev.t1) <= MARK_GAP_MS
+            let prev = *group.last().unwrap();
+            if stroke.t0.saturating_sub(strokes[prev].t1) <= JOIN_MS
                 && group.len() < MAX_MARK_STROKES
+                && continues_drawing(inks[prev].as_ref().unwrap(), inks[i].as_ref().unwrap())
             {
                 group.push(i);
                 continue;
@@ -364,7 +384,7 @@ pub fn marks_of(strokes: &[Stroke]) -> Vec<Mark> {
                         let pts = s.normalized_points();
                         let b = bounds(&pts);
                         let size = (b[2] - b[0]) * s.fw as f32 + (b[3] - b[1]) * s.fh as f32;
-                        (s, ink_of(s), b, pts, size)
+                        (s, inks[j].as_ref().unwrap(), b, pts, size)
                     })
                     .collect();
                 sized.sort_by(|a, b| b.4.total_cmp(&a.4));
@@ -671,12 +691,31 @@ pub fn describe_event(event: &InteractionEvent) -> String {
 }
 
 pub fn timeline(bundle: &ScrawlBundle) -> Vec<String> {
-    let mut items: Vec<(u64, String)> = bundle
-        .transcript
-        .segments
+    // One recognition segment can span the entire recording. Use the
+    // matching phrases at their first word's time for separate drawings.
+    let speech = |t, text: &str| (t, format!("{} “{text}”", format_clock(t)));
+    let mut items: Vec<_> = if bundle
+        .keyframes
         .iter()
-        .map(|s| (s.t0, format!("{} “{}”", format_clock(s.t0), s.text)))
-        .collect();
+        .filter(|k| k.said.is_some() && !marks_on(k, &bundle.marks).is_empty())
+        .nth(1)
+        .is_some()
+        && let Some(parts) = crate::agent_context::frame_words(bundle)
+    {
+        bundle
+            .keyframes
+            .iter()
+            .zip(parts)
+            .filter_map(|(k, words)| Some(speech(words.first()?.t0, k.said.as_deref()?)))
+            .collect()
+    } else {
+        bundle
+            .transcript
+            .segments
+            .iter()
+            .map(|s| speech(s.t0, &s.text))
+            .collect()
+    };
     for mark in &bundle.marks {
         let frame = bundle.keyframes.iter().find(|k| mark_on_keyframe(mark, k));
         let suffix = frame
@@ -865,6 +904,7 @@ pub fn summary_markdown_with(
             }
         }
     } else if !bundle.keyframes.is_empty() {
+        let timed_words = std::cell::OnceCell::new();
         let first_t = bundle.keyframes[0].t;
         for (t, label) in &app_events {
             if *t < first_t {
@@ -886,13 +926,34 @@ pub fn summary_markdown_with(
                 .and_then(|id| bundle.marks.iter().find(|m| &m.id == id))
                 .is_some_and(|m| m.shape == Shape::Flag);
             let flag_marker = if flag { " ⚑" } else { "" };
-            match frame
+            let shown = marks_on(frame, &bundle.marks);
+            let shared_words = if shown.len() > 1 {
+                timed_words
+                    .get_or_init(|| crate::agent_context::frame_words(bundle))
+                    .as_ref()
+                    .map(|all| &all[i])
+            } else {
+                None
+            };
+            let said = frame
                 .said
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(said) => {
+                .filter(|s| !s.is_empty());
+            match (said, shared_words) {
+                (Some(_), Some(words)) => {
+                    let quotes = crate::keyframes::mark_quotes(&shown, words);
+                    out.push_str(&format!("- #{} ({clock}){screen_marker}\n", frame.index));
+                    for (n, (mark, quote)) in shown.iter().zip(quotes).enumerate() {
+                        let label = crate::agent_context::mark_label(mark, Some(n + 1));
+                        out.push_str(&format!("  {label}"));
+                        if let Some(quote) = quote {
+                            out.push_str(&format!(" “{quote}”"));
+                        }
+                        out.push('\n');
+                    }
+                }
+                (Some(said), _) => {
                     let action_marker = if flag {
                         " ⚑".to_owned()
                     } else if frame.reason == KeyframeReason::Click {
@@ -915,7 +976,7 @@ pub fn summary_markdown_with(
                         frame.index
                     ));
                 }
-                None => out.push_str(&format!(
+                (None, _) => out.push_str(&format!(
                     "- #{} ({clock}){screen_marker}{flag_marker} {}\n",
                     frame.index, frame.event
                 )),
@@ -1616,6 +1677,18 @@ mod tests {
         assert_eq!(shape_of(&s), Shape::Circle);
         s.pin = Some(1);
         assert_eq!(shape_of(&s), Shape::Pin);
+    }
+
+    #[test]
+    fn moving_to_a_new_target_or_pausing_starts_a_new_drawing() {
+        let left = [[0.1, 0.5], [0.2, 0.5]];
+        let right = [[0.7, 0.5], [0.9, 0.5]];
+        let marks = marks_of(&[stroke(&left, 0), stroke(&right, 220), stroke(&right, 1_100)]);
+        assert_eq!(marks.len(), 3);
+        let ring = ellipse([0.5, 0.5], [0.2, 0.2], 0.0, 2.0 * PI);
+        let marks = marks_of(&[stroke(&ring, 0), stroke(&ring, 400)]);
+        assert_eq!(marks.len(), 2);
+        assert!(marks.iter().all(|m| m.shape == Shape::Circle));
     }
 
     #[test]

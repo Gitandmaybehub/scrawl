@@ -159,13 +159,11 @@ fn nearest_frame(frames: &[&RgbaFrame], t: u64) -> usize {
 const CLAUSE_GAP_MS: u64 = 1_500;
 /// A spoken cue only cuts a keyframe if its image differs from every keyframe already chosen.
 const CUE_NOVELTY: f32 = 0.03;
-/// Marks share a keyframe while the screen around their ink (`INK_CONTEXT` beyond it, as a
-/// fraction of the frame) differs from the latest one's by less than this.
+/// Check the screen around the ink when compacting repeated taps or a full sheet.
 const SAME_SCREEN: f32 = 0.05;
 const INK_CONTEXT: f32 = 0.08;
 const CELL_CHANGE: f32 = 0.04;
-/// A group of marks on one screen closes past this span or this much ink, so one frame stays
-/// legible and its words stay near its ink.
+/// Limits for repeated silent taps on the same target.
 const GROUP_MS: u64 = 20_000;
 const GROUP_STROKES: usize = 12;
 /// A keyframe owns too much when its stretch holds more words or time than this; a frame from
@@ -173,15 +171,22 @@ const GROUP_STROKES: usize = 12;
 const COVERAGE_WORDS: f32 = 100.0;
 const COVERAGE_MS: f32 = 35_000.0;
 
-/// Marks in drawing order, grouped while they were drawn on the same screen with no click or drag
-/// (`actions`, sorted times) between them; then neighbouring groups merge until they fit `budget`,
-/// same-screen pairs with the least ink first, else the most alike. Flags stay on their own.
+/// A drawing is already a group of related strokes. Give it a separate image
+/// even if the pixels underneath it never change. Only repeated silent taps
+/// or an overflowing sheet need a screen comparison.
 fn group_marks(
     frames: &[&RgbaFrame],
     marks: &[Mark],
     actions: &[u64],
+    timed: bool,
     budget: usize,
 ) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..marks.len()).collect();
+    order.sort_by_key(|&i| marks[i].t1);
+    let compact_taps = !timed && marks.iter().any(|m| m.shape == Shape::Tap);
+    if !compact_taps && order.len() <= budget {
+        return order.into_iter().map(|i| vec![i]).collect();
+    }
     let at: Vec<usize> = marks.iter().map(|m| nearest_frame(frames, m.t1)).collect();
     let mut drawn: Vec<usize> = (0..marks.len())
         .filter(|&i| marks[i].shape != Shape::Flag)
@@ -241,8 +246,6 @@ fn group_marks(
             })
             .fold(0.0, f32::max)
     };
-    let mut order: Vec<usize> = (0..marks.len()).collect();
-    order.sort_by_key(|&i| marks[i].t1);
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for i in order {
         let acted = |j: usize| {
@@ -251,8 +254,14 @@ fn group_marks(
         };
         match groups.last_mut() {
             Some(group)
-                if marks[i].shape != Shape::Flag
-                    && drawn(group)
+                if compact_taps
+                    && marks[i].shape == Shape::Tap
+                    && marks[group[0]].shape == Shape::Tap
+                    && marks[i]
+                        .box_norm
+                        .iter()
+                        .zip(marks[group[0]].box_norm)
+                        .all(|(a, b)| (a - b).abs() < 0.03)
                     && marks[i].t1.saturating_sub(marks[group[0]].t0) <= GROUP_MS
                     && ink(group) + marks[i].strokes.len() <= GROUP_STROKES
                     && !acted(*group.last().unwrap())
@@ -282,7 +291,16 @@ fn group_marks(
     while groups.len() > budget {
         let Some(k) = (1..groups.len())
             .filter_map(|k| costs[k].map(|cost| (k, cost)))
-            .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .min_by(|&(i, a), &(j, b)| {
+                // For equal amounts of ink prefer neighbours close in time.
+                let gap = |k: usize| {
+                    let before = *groups[k - 1].last().unwrap();
+                    marks[groups[k][0]].t0.saturating_sub(marks[before].t1)
+                };
+                a.0.cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then_with(|| gap(i).cmp(&gap(j)))
+            })
             .map(|(k, _)| k)
         else {
             break;
@@ -333,32 +351,99 @@ fn word_count(text: &str) -> usize {
         .max(1)
 }
 
-/// Each keyframe's text runs from the start of the clause in progress at its anchor (when its
-/// action began, or the cue word) until the next keyframe's start, so the transcript is
-/// partitioned in order with nothing repeated or dropped. Speech before the first keyframe
-/// belongs to it.
-fn align_transcript(
-    selected: &mut [(Keyframe, RgbaFrame)],
+#[derive(Clone, Copy)]
+struct Anchor {
+    start: u64,
+    ink_end: Option<u64>,
+}
+
+impl Anchor {
+    fn at(start: u64) -> Self {
+        Self {
+            start,
+            ink_end: None,
+        }
+    }
+}
+
+/// The video sample can lag behind a long stroke or be identical for two marks.
+/// Use the actual pen times, including when a missing transcript arrives later.
+pub fn align_transcript<'a>(
+    frames: impl Iterator<Item = &'a mut Keyframe>,
+    marks: &[Mark],
     anchors: &[u64],
     transcript: &TranscriptData,
 ) {
-    let times: Vec<u64> = selected.iter().map(|(frame, _)| frame.t).collect();
-    for ((frame, _), said) in selected
-        .iter_mut()
-        .zip(said_per_keyframe(&times, anchors, transcript))
+    let frames: Vec<_> = frames.collect();
+    let spans: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, frame)| {
+            let shown = crate::sketch::marks_on(frame, marks);
+            if let Some(first) = shown.first() {
+                Anchor {
+                    start: first.t0,
+                    ink_end: shown.iter().map(|m| m.t1).max(),
+                }
+            } else {
+                Anchor::at(anchors.get(i).copied().unwrap_or(frame.t))
+            }
+        })
+        .collect();
+    for (frame, said) in frames
+        .into_iter()
+        .zip(said_per_keyframe(&spans, transcript))
     {
         frame.said = said;
     }
 }
 
-/// `align_transcript` for keyframes at `times` (anchored at `anchors`, or their own time where
-/// missing): each one's words, or `None`.
-pub fn said_per_keyframe(
-    times: &[u64],
-    anchors: &[u64],
-    transcript: &TranscriptData,
-) -> Vec<Option<String>> {
-    if times.is_empty() {
+/// Pick a word boundary in the gap between drawings. A phrase may start a
+/// fraction before the pen lifts or after it lands. Never snap back through
+/// the middle of a drawing. Without a break, use the nearer drawing.
+fn drawing_cut(
+    prev: Anchor,
+    next: Anchor,
+    units: &[(u64, u64, &str)],
+    clauses: &[(u64, u64)],
+) -> usize {
+    const SLACK_MS: u64 = 300;
+    let end = prev.ink_end.unwrap_or(prev.start);
+    let middle = end.midpoint(next.start);
+    let lo = end.saturating_sub(SLACK_MS).max(prev.start.midpoint(end));
+    let hi = next
+        .start
+        .saturating_add(SLACK_MS)
+        .min(next.start.midpoint(next.ink_end.unwrap_or(next.start)));
+    let first = units.partition_point(|u| u.0 < lo);
+    let cut = units
+        .iter()
+        .enumerate()
+        .skip(first.max(1))
+        .take_while(|(_, u)| u.0 <= hi)
+        .filter_map(|(i, &(t, _, word))| {
+            let clause = clauses.binary_search_by_key(&t, |c| c.0).is_ok();
+            let join = matches!(
+                word.trim().to_ascii_lowercase().as_str(),
+                "and" | "but" | "then" | "now" | "also" | "next"
+            );
+            (clause || join).then_some((!clause, t.abs_diff(middle), i))
+        })
+        .min();
+    cut.map_or_else(
+        || {
+            units
+                .iter()
+                .position(|&(t0, t1, _)| t0.midpoint(t1) >= middle)
+                .unwrap_or(units.len())
+        },
+        |(_, _, i)| i,
+    )
+}
+
+/// Partition in word order so that even identical words are assigned exactly once.
+fn said_per_keyframe(anchors: &[Anchor], transcript: &TranscriptData) -> Vec<Option<String>> {
+    if anchors.is_empty() {
         return Vec::new();
     }
     let mut units: Vec<(u64, u64, &str)> = if transcript.words.is_empty() {
@@ -405,26 +490,27 @@ pub fn said_per_keyframe(
             .find(|(t0, t1)| *t0 <= anchor && anchor <= *t1)
             .map_or(anchor, |clause| clause.0)
     };
-    let mut starts: Vec<u64> = Vec::with_capacity(times.len());
-    for (i, &t) in times.iter().enumerate() {
-        let anchor = anchors.get(i).copied().unwrap_or(t);
-        let mut start = clause_start(anchor);
-        if let Some(&prev) = starts.last()
-            && start <= prev
-        {
-            // Two keyframes in one clause: the later one takes the words from its own moment.
-            start = anchor.max(prev + 1);
+    let mut cuts = Vec::with_capacity(anchors.len() - 1);
+    let mut last_start = clause_start(anchors[0].start);
+    for pair in anchors.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        let mut start = clause_start(next.start);
+        if start <= last_start {
+            start = next.start.max(last_start.saturating_add(1));
         }
-        starts.push(start);
+        last_start = start;
+        let cut = if prev.ink_end.is_some() || next.ink_end.is_some() {
+            drawing_cut(prev, next, &units, &clauses)
+        } else {
+            units.partition_point(|u| u.0.saturating_add(50) < start)
+        };
+        cuts.push(cut.max(cuts.last().copied().unwrap_or(0)));
     }
 
-    let mut text = vec![String::new(); times.len()];
-    for (t0, _, unit) in units {
+    let mut text = vec![String::new(); anchors.len()];
+    for (i, (_, _, unit)) in units.into_iter().enumerate() {
         let unit = unit.trim();
-        let mut index = starts
-            .iter()
-            .rposition(|&start| start <= t0.saturating_add(50))
-            .unwrap_or(0);
+        let mut index = cuts.partition_point(|&cut| cut <= i);
         // ASR words normally include their punctuation; separate punctuation tokens
         // and contractions should still produce natural text.
         let attached = unit.starts_with([',', '.', '!', '?', ';', ':', '’', '\'', ')', ']', '”']);
@@ -445,6 +531,23 @@ pub fn said_per_keyframe(
     text.into_iter()
         .map(|text| if text.is_empty() { None } else { Some(text) })
         .collect()
+}
+
+/// A sheet can run out of slots. Subdivide only this frame's words, so a
+/// shared picture still has one quote per drawing in the pasted summary.
+pub(crate) fn mark_quotes(marks: &[&Mark], words: &[&WordTiming]) -> Vec<Option<String>> {
+    let anchors: Vec<_> = marks
+        .iter()
+        .map(|m| Anchor {
+            start: m.t0,
+            ink_end: Some(m.t1),
+        })
+        .collect();
+    let transcript = TranscriptData {
+        words: words.iter().copied().cloned().collect(),
+        ..Default::default()
+    };
+    said_per_keyframe(&anchors, &transcript)
 }
 
 /// Select representative captured frames. Callers use `keyframe_budget` for the
@@ -493,25 +596,29 @@ pub fn select_keyframes(
             _ => None,
         })
         .collect();
-    let mut candidates: Vec<Candidate> = group_marks(&frames, marks, &actions, max_keyframes)
-        .into_iter()
-        .map(|group| {
-            let (first, last) = (&marks[group[0]], &marks[*group.last().unwrap()]);
-            Candidate {
-                frame: nearest_frame(&frames, last.t1),
-                span: (first.t0, last.t1),
-                score: 100.0,
-                reason: KeyframeReason::Mark,
-                event: group
-                    .iter()
-                    .map(|&i| describe_mark(&marks[i]))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                marks: group,
-                cursor: None,
-            }
-        })
-        .collect();
+    let timed = !transcript.words.is_empty()
+        || !transcript.segments.is_empty()
+        || transcript.missing.as_ref().is_some_and(|m| m.retry);
+    let mut candidates: Vec<Candidate> =
+        group_marks(&frames, marks, &actions, timed, max_keyframes)
+            .into_iter()
+            .map(|group| {
+                let (first, last) = (&marks[group[0]], &marks[*group.last().unwrap()]);
+                Candidate {
+                    frame: nearest_frame(&frames, last.t1),
+                    span: (first.t0, last.t1),
+                    score: 100.0,
+                    reason: KeyframeReason::Mark,
+                    event: group
+                        .iter()
+                        .map(|&i| describe_mark(&marks[i]))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    marks: group,
+                    cursor: None,
+                }
+            })
+            .collect();
     let deltas: Vec<_> = thumbnails
         .windows(2)
         .map(|pair| scene_transition_diff(&pair[0], &pair[1]))
@@ -679,7 +786,7 @@ pub fn select_keyframes(
         let t = frames[candidate.frame].t_ms;
         if selected.iter().any(|other| {
             frames[other.frame].t_ms.abs_diff(t) < FRAME_GAP_MS
-                || (other.marks.len() > 1 && other.span.0 <= t && t <= other.span.1)
+                || (!other.marks.is_empty() && other.span.0 <= t && t <= other.span.1)
         }) {
             return false;
         }
@@ -765,7 +872,7 @@ pub fn select_keyframes(
             )
         })
         .collect();
-    align_transcript(&mut out, &anchors, transcript);
+    align_transcript(out.iter_mut().map(|(k, _)| k), marks, &anchors, transcript);
     out
 }
 
@@ -956,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_on_one_screen_share_a_keyframe() {
+    fn repeated_silent_taps_on_one_target_can_share_a_keyframe() {
         let frames = vec![
             frame(0, 0),
             frame(1000, 255),
@@ -1182,6 +1289,107 @@ mod tests {
                 text: text.into(),
             })
             .collect()
+    }
+
+    #[test]
+    fn consecutive_drawings_keep_their_phrases_on_an_unchanged_screen() {
+        let frames: Vec<_> = (0..=40).map(|i| frame(i * 250, 90)).collect();
+        let mut marks: Vec<_> = [(500, 1_450), (2_850, 3_300), (4_400, 6_000), (7_300, 8_100)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t0, t1))| Mark {
+                t0,
+                shape: Shape::Circle,
+                strokes: vec![i],
+                ..mark(&format!("m{i}"), t1)
+            })
+            .collect();
+        let transcript = TranscriptData {
+            words: words(&[
+                (0, "Keep"),
+                (500, "this"),
+                (900, "size,"),
+                (1_300, "but"),
+                (1_600, "give"),
+                (1_900, "the"),
+                (2_700, "label"),
+                (3_200, "space"),
+                (3_750, "and"),
+                (4_200, "move"),
+                (4_500, "this"),
+                (5_300, "up"),
+                (5_800, "here."),
+                (6_700, "Leave"),
+                (7_000, "that"),
+                (8_000, "alone."),
+            ]),
+            ..Default::default()
+        };
+        let selected = select_keyframes(&frames, &[], &mut marks, &[], &transcript, 6);
+        let expected = [
+            Some("Keep this size,"),
+            Some("but give the label space"),
+            Some("and move this up here."),
+            Some("Leave that alone."),
+        ];
+        assert_eq!(
+            selected
+                .iter()
+                .map(|(k, _)| k.said.as_deref())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for ((k, _), m) in selected.iter().zip(&marks) {
+            assert_eq!(crate::sketch::marks_on(k, &marks), [m]);
+        }
+        let mut again: Vec<_> = selected.into_iter().map(|(k, _)| k).collect();
+        for k in &mut again {
+            k.said = None;
+        }
+        align_transcript(again.iter_mut(), &marks, &[], &transcript);
+        assert_eq!(
+            again.iter().map(|k| k.said.as_deref()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn one_video_sample_does_not_collapse_two_spoken_targets() {
+        let mut marks = [mark("m1", 600), mark("m2", 1_000)];
+        let transcript = TranscriptData {
+            words: words(&[(300, "move"), (550, "this"), (800, "keep"), (970, "this")]),
+            ..Default::default()
+        };
+        let selected = select_keyframes(&[frame(750, 80)], &[], &mut marks, &[], &transcript, 6);
+        assert_eq!(selected.len(), 2);
+        assert_ne!(marks[0].frame, marks[1].frame);
+        assert_eq!(selected[0].0.said.as_deref(), Some("move this"));
+        assert_eq!(selected[1].0.said.as_deref(), Some("keep this"));
+    }
+
+    #[test]
+    fn short_recordings_can_show_more_than_six_drawings() {
+        let frames: Vec<_> = (1..=9).map(|i| frame(i * 1_000, 50)).collect();
+        let mut marks: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Mark {
+                shape: Shape::Underline,
+                strokes: vec![i],
+                ..mark(&format!("m{i}"), f.t_ms)
+            })
+            .collect();
+        let budget = keyframe_budget(10_000, marks.len());
+        let selected = select_keyframes(
+            &frames,
+            &[],
+            &mut marks,
+            &[],
+            &TranscriptData::default(),
+            budget,
+        );
+        assert_eq!(selected.len(), marks.len());
+        assert_eq!(keyframe_budget(10_000, 30), MAX_KEYFRAMES);
     }
 
     #[test]
@@ -1509,7 +1717,7 @@ mod tests {
     #[test]
     fn the_budget_grows_with_duration() {
         let budget: Vec<_> = [8_000, 39_999, 40_000, 67_600, 140_000, 268_000]
-            .map(keyframe_budget)
+            .map(|ms| keyframe_budget(ms, 0))
             .into();
         assert_eq!(budget, [6, 6, 7, 8, 12, 12]);
     }
@@ -1564,7 +1772,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            said_per_keyframe(&[1_000, 5_000], &[], &transcript),
+            said_per_keyframe(&[Anchor::at(1_000), Anchor::at(5_000)], &transcript),
             [Some("Lots of glitches.".into()), Some("Yeah".into())]
         );
     }

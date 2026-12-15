@@ -346,9 +346,10 @@ pub fn annotate_keyframe_marks_in_place(
         return;
     }
     let (k, size, pin_scale) = annotation_sizes(w, h);
-    // A mark keyframe shows every mark drawn on its screen. Flags carry no ink, so a flagged
-    // keyframe still shows the strokes of its moment.
+    // Saved frames show their own drawings. A time-based zoom has no file
+    // and still needs to show the ink that was visible at that instant.
     let shown = crate::sketch::marks_on(keyframe, marks);
+    let mut stroke_in_tl = false;
     for (index, stroke) in strokes.iter().enumerate() {
         if stroke.laser {
             continue;
@@ -357,7 +358,11 @@ pub fn annotate_keyframe_marks_in_place(
         let active = belongs
             || (shown.is_empty()
                 && stroke.t0 <= keyframe.t
-                && keyframe.t.saturating_sub(stroke.t1) <= MARK_GAP_MS);
+                && keyframe.t.saturating_sub(stroke.t1) <= MARK_GAP_MS
+                && (keyframe.file.is_empty()
+                    || !marks
+                        .iter()
+                        .any(|m| m.frame.is_some() && m.strokes.contains(&index))));
         if !active {
             continue;
         }
@@ -367,6 +372,7 @@ pub fn annotate_keyframe_marks_in_place(
             .filter(|&(_, _, t)| belongs || t <= keyframe.t)
             .map(|(x, y, _)| [x * w, y * h])
             .collect();
+        stroke_in_tl |= points.iter().any(|&[x, y]| x < 0.30 * w && y < 0.18 * h);
         if let Some(number) = stroke.pin {
             if let Some(&point) = points.first() {
                 draw_pin(frame, point, number, pin_scale);
@@ -449,16 +455,6 @@ pub fn annotate_keyframe_marks_in_place(
     let in_top_left = |[x, y]: [f32; 2]| x < 0.30 && y < 0.18;
     let in_top_right = |[x, y]: [f32; 2]| x > 0.70 && y < 0.18;
     let focus_pt = keyframe.cursor.or(click);
-    let stroke_in_tl = strokes.iter().enumerate().any(|(idx, s)| {
-        !s.laser
-            && (shown.iter().any(|m| m.strokes.contains(&idx))
-                || (shown.is_empty()
-                    && s.t0 <= keyframe.t
-                    && keyframe.t.saturating_sub(s.t1) <= MARK_GAP_MS))
-            && s.timed_points()
-                .into_iter()
-                .any(|(x, y, t)| t <= keyframe.t && in_top_left([x, y]))
-    });
     let busy_top_left = focus_pt.is_some_and(in_top_left) || stroke_in_tl;
     let busy_top_right = focus_pt.is_some_and(in_top_right);
     frame.badge_top_right = busy_top_left && !busy_top_right;
@@ -1954,6 +1950,46 @@ mod tests {
         let result = render_annotated_keyframe(&base, &key(1), &[future], &[], &[]);
         assert_eq!(&result.rgba[100 * 320 * 4..], &base.rgba[100 * 320 * 4..]);
         assert!(base.rgba.chunks_exact(4).all(|p| p == [20, 20, 20, 255]));
+    }
+
+    #[test]
+    fn a_later_click_cannot_inherit_the_previous_drawings_ink() {
+        let strokes = [Stroke {
+            t0: 100,
+            t1: 500,
+            fw: 320,
+            fh: 200,
+            on: None,
+            pin: None,
+            laser: false,
+            pts: vec![8000, 6000, 0, 1000, 1000, 400],
+        }];
+        let mut marks = crate::sketch::marks_of(&strokes);
+        let mut first = key(1);
+        first.t = 400;
+        marks[0].frame = Some(first.file.clone());
+        let mut other = key(2);
+        other.t = 1_400;
+        other.reason = KeyframeReason::Click;
+        other.mark_id = None;
+        other.cursor = None;
+        let base = solid(320, 200, [20, 20, 20, 255]);
+        let mut picture = base.clone();
+        annotate_keyframe_marks_in_place(&mut picture, &first, &strokes, &marks, &[]);
+        assert_ne!(picture.rgba, base.rgba);
+        assert!(
+            picture.badge_top_right,
+            "the whole mark must dodge the number"
+        );
+        let mut click = base.clone();
+        annotate_keyframe_marks_in_place(&mut click, &other, &strokes, &marks, &[]);
+        assert!(click.rgba == base.rgba && !click.badge_top_right);
+        other.file.clear();
+        annotate_keyframe_marks_in_place(&mut click, &other, &strokes, &marks, &[]);
+        assert!(
+            click.rgba != base.rgba,
+            "a timed zoom still shows recent ink"
+        );
     }
 
     #[test]
