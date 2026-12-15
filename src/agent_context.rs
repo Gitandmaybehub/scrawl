@@ -235,7 +235,7 @@ fn normalized(text: &str) -> String {
 /// Recovers which timed words each keyframe's `said` was built from (`keyframes::align_transcript`
 /// gives every frame a run of the time-sorted words). `None` when the transcript has no word
 /// times or the text doesn't line up, and the speech is then shown whole.
-fn frame_words(bundle: &ScrawlBundle) -> Option<Vec<Vec<&WordTiming>>> {
+pub(crate) fn frame_words(bundle: &ScrawlBundle) -> Option<Vec<Vec<&WordTiming>>> {
     let mut words: Vec<&WordTiming> = bundle
         .transcript
         .words
@@ -260,9 +260,44 @@ fn frame_words(bundle: &ScrawlBundle) -> Option<Vec<Vec<&WordTiming>>> {
         if acc != target {
             return None;
         }
+        // Keep separate closing punctuation with the preceding run, including
+        // the final word of a recording.
+        while !taken.is_empty()
+            && next < words.len()
+            && words[next]
+                .text
+                .trim()
+                .starts_with([',', '.', '!', '?', ';', ':', ')', ']', '”'])
+            && normalized(&words[next].text).is_empty()
+        {
+            taken.push(words[next]);
+            next += 1;
+        }
         out.push(taken);
     }
-    Some(out)
+    // Never replace a complete speech segment with partial frame text.
+    (next == words.len()).then_some(out)
+}
+
+/// A click keyframe shows the result a moment after its action. Recover
+/// the action time for a saved bundle that is transcribed later.
+pub(crate) fn click_anchor(frame: &Keyframe, events: &[InteractionEvent]) -> Option<u64> {
+    if frame.reason != KeyframeReason::Click {
+        return None;
+    }
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                InteractionEvent::Click { .. } | InteractionEvent::Drag { .. }
+            )
+        })
+        .map(InteractionEvent::timestamp_ms)
+        .filter(|&t| {
+            t <= frame.t.saturating_add(200) && frame.t.saturating_sub(t) <= CLICK_ANCHOR_MS
+        })
+        .max()
 }
 
 /// When each keyframe's stretch of the recording starts: its first word, first mark or own moment,
@@ -272,23 +307,7 @@ fn frame_starts(bundle: &ScrawlBundle, words: Option<&[Vec<&WordTiming>]>) -> Ve
     for (i, frame) in bundle.keyframes.iter().enumerate() {
         let first_word = words.and_then(|w| w[i].first().map(|w| w.t0));
         let first_mark = marks_on(frame, &bundle.marks).first().map(|m| m.t0);
-        // A click keyframe is cut a moment after its click.
-        let click = (frame.reason == KeyframeReason::Click)
-            .then(|| {
-                bundle
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        matches!(
-                            e,
-                            InteractionEvent::Click { .. } | InteractionEvent::Drag { .. }
-                        )
-                    })
-                    .map(InteractionEvent::timestamp_ms)
-                    .filter(|&t| t <= frame.t + 200 && frame.t.saturating_sub(t) <= CLICK_ANCHOR_MS)
-                    .max()
-            })
-            .flatten();
+        let click = click_anchor(frame, &bundle.events);
         let start = [Some(frame.t), first_word, first_mark, click]
             .into_iter()
             .flatten()
@@ -645,7 +664,7 @@ fn quoted(text: &str) -> String {
     }
 }
 
-fn mark_label(mark: &Mark, number: Option<usize>) -> String {
+pub(crate) fn mark_label(mark: &Mark, number: Option<usize>) -> String {
     let n = number.map(circled).unwrap_or_default();
     format!("✎{n} {} {}", format_clock(mark.t0), mark_text(mark))
 }
@@ -897,6 +916,70 @@ mod tests {
             autocrop: None,
             destination: None,
         }
+    }
+
+    #[test]
+    fn one_long_speech_segment_keeps_each_drawings_word_time() {
+        let mut b = bundle(
+            words(&[(500, "Here."), (3_500, "There.")]),
+            vec![
+                keyframe(1, 1_100, KeyframeReason::Mark, "Here."),
+                keyframe(2, 4_100, KeyframeReason::Mark, "There."),
+            ],
+        );
+        b.transcript.segments.push(TranscriptSegment {
+            t0: 500,
+            t1: 3_750,
+            text: "Here. There.".into(),
+        });
+        b.strokes = vec![stroke(700, 0.1, 0.2), stroke(3_700, 0.7, 0.8)];
+        b.marks = crate::sketch::marks_of(&b.strokes);
+        for (m, k) in b.marks.iter_mut().zip(&b.keyframes) {
+            m.frame = Some(k.file.clone());
+        }
+        let times = crate::sketch::timeline(&b);
+        assert_eq!(times[0], "0:00 “Here.”");
+        assert_eq!(times[2], "0:03 “There.”");
+        assert_eq!(times.len(), 4);
+        b.keyframes[1].said = None;
+        assert_eq!(crate::sketch::timeline(&b)[0], "0:00 “Here. There.”");
+    }
+
+    #[test]
+    fn default_summary_pairs_each_drawing_with_its_words_on_a_full_sheet() {
+        let mut b = bundle(
+            words(&[
+                (500, "Move"),
+                (850, "this"),
+                (1_200, "and"),
+                (1_600, "hide"),
+                (1_900, "that"),
+                (2_050, "."),
+            ]),
+            vec![keyframe(
+                1,
+                2_000,
+                KeyframeReason::Mark,
+                "Move this and hide that.",
+            )],
+        );
+        b.strokes = vec![stroke(500, 0.1, 0.2), stroke(1_600, 0.7, 0.8)];
+        b.marks = crate::sketch::marks_of(&b.strokes);
+        for mark in &mut b.marks {
+            mark.frame = Some(b.keyframes[0].file.clone());
+        }
+        let text = crate::sketch::summary_markdown_with(&b, std::path::Path::new("/b"), false);
+        assert!(
+            text.lines()
+                .any(|s| s.contains("✎①") && s.ends_with("“Move this”")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|s| s.contains("✎②") && s.ends_with("“and hide that.”")),
+            "{text}"
+        );
+        assert_eq!(text.matches("Move this").count(), 1);
     }
 
     #[test]

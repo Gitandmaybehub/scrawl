@@ -36,7 +36,7 @@ When you answer, refer to moments the same way, as in "#3 (0:10)", so the person
 
 What the drawings mean:
 
-- Red strokes, circles, underlines and arrows are the person's marks, and they point at the problem. Marks drawn on the same screen all show on one keyframe. When there are several, the text numbers them in drawing order (`✎① 0:06 …`, `✎② 0:09 …`); the image shows only the ink, so use `scrawl zoom --mark` to see which ink is which.
+- Match each numbered picture to the words on its line. This fork separates drawings made at different times even when the screen stays the same. Quick connected strokes can be a single drawing. Older captures and sheets with more than 12 drawings can have several marks in one picture. Look for numbered lines (`✎① 0:06 …`, `✎② 0:09 …`) and use `scrawl inspect --marks` or `scrawl zoom --mark` to identify individual marks. The numbers on the pictures identify frames.
 - A ripple around the cursor shows a click or tap, and a finger trail shows a swipe.
 - A glowing red trail that tapers off is the laser pointer, used to point without leaving a mark.
 

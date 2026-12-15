@@ -7,7 +7,7 @@ pub use crate::windows::{CursorSample, WindowSnapshot};
 /// Coordinates in `Stroke::pts` are scaled to `0..=10_000` (1/10000 of target width/height).
 pub const SCALE: i32 = 10_000;
 
-/// Pause longer than this (ms) between strokes starts a new `Mark`.
+/// How long recent ink can remain on a frame without an assigned drawing (ms).
 pub const MARK_GAP_MS: u64 = 1_200;
 
 /// Maximum strokes grouped into a single `Mark`.
@@ -22,10 +22,11 @@ pub const BASE_KEYFRAMES: usize = 6;
 /// Maximum keyframes selected for a contact sheet.
 pub const MAX_KEYFRAMES: usize = 12;
 
-/// Keyframes a capture of this length may use: `BASE_KEYFRAMES` up to 40 s, then one more per
-/// 20 s, up to `MAX_KEYFRAMES` at 2:20. Each image costs a reading model ~1–1.5k tokens.
-pub fn keyframe_budget(duration_ms: u64) -> usize {
-    (BASE_KEYFRAMES + duration_ms.saturating_sub(20_000) as usize / 20_000).min(MAX_KEYFRAMES)
+/// Allow a short recording with many drawings to use the full sheet, too.
+pub fn keyframe_budget(duration_ms: u64, marks: usize) -> usize {
+    (BASE_KEYFRAMES + duration_ms.saturating_sub(20_000) as usize / 20_000)
+        .max(marks)
+        .min(MAX_KEYFRAMES)
 }
 
 /// Formats milliseconds as `M:SS` (e.g. `0:04`, `1:23`).
