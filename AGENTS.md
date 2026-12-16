@@ -9,6 +9,7 @@ This repository is Christian's fork of upstream `kitlangton/scrawl`. Fork change
 - **PR #1 (`fix/pen-under-remote-desktop`)**: adds a macOS mouse pen that works over Chrome Remote Desktop, draws smooth curves through sparse remote-desktop points, treats a left double click as a click, and writes the sign-in token file private from the start.
 - **PR #2**: updates `README.md` with fork notes explaining the mouse pen and source build.
 - **PR #3 (`fix/gng-spelling`)**: updates transcripts to write `GNG` where speech models hear `G&G`.
+- **Double click and hold drags** (`fix/double-click-hold-drags`): the second press of a left double click goes to the app below as it happens (`PenStep::Grab` in `src/capture/macos.rs`), so holding it drags what is under the pointer and never inks. The capture records it as a click or drag. Test pen changes with `CGPostMouseEvent` input (Chrome Remote Desktop sends button states), as in `a_double_click_held_and_dragged_drags_in_the_app_below`.
 - New captures **pair each drawing with the words spoken during it**, even on an unchanged screen. Quick connected strokes can form a single mark. Keep the pre-render, final selection and later transcription aligned. See `docs/keyframes-and-text.md` for the 12-picture limit and how to read shared pictures.
 
 The sections below come from upstream `kitlangton/scrawl` and describe the core architecture.
