@@ -108,6 +108,10 @@ pub struct ScrawlBundle {
     /// recovers to the same place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<Destination>,
+    /// The browser tab a Mac capture ended on (`routing::page_address`): the summary names the
+    /// page, which the window title alone often doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,7 +487,10 @@ pub enum InteractionEvent {
         t: u64,
         x: f32,
         y: f32,
+        /// Toward the right of the page is positive.
         dx: f32,
+        /// Toward the bottom of the page is positive (`scrolled down`). Mac and Windows captures
+        /// saved before this was fixed hold the opposite sign.
         dy: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,

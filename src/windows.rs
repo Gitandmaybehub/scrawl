@@ -72,6 +72,8 @@ pub struct ActivityLog {
     /// When the finish sequence began and how long stopping capture streams took.
     pub stop_started: Option<Instant>,
     pub stop_ms: Option<u64>,
+    /// The browser tab the capture ended on, when one was in front or captured.
+    pub page_url: Option<String>,
 }
 
 impl ActivityLog {

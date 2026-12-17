@@ -11,7 +11,7 @@ use crate::sketch::{
     describe_event, direction, mark_on_keyframe, marks_on, quote_label, settled_events,
 };
 
-/// One keyframe's text: `head` follows `- #N (M:SS)` on the bullet line, `lines` go under it.
+/// One keyframe's text: `head` follows `#N M:SS` on the keyframe's line, `lines` go under it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameText {
     pub head: String,
@@ -41,6 +41,13 @@ const REPEAT_MS: u64 = 3_000;
 
 /// More on-screen windows than this changing at once (a Space switch) is one line.
 const WINDOW_BURST: usize = 4;
+
+/// A window narrower or shorter than this (points) is a bar, not a window: Chrome's link
+/// preview at the bottom of the page, a toast, a quick-reply strip.
+const MIN_WINDOW_SIDE: i32 = 100;
+
+/// A run of scrolls that moves this far or less (lines) is a nudge, not a scroll.
+const TINY_SCROLL: f32 = 2.0;
 
 #[derive(Clone, Debug)]
 enum Item<'a> {
@@ -112,9 +119,9 @@ pub fn keyframe_texts(bundle: &ScrawlBundle) -> Vec<FrameText> {
             };
             if let Some(changed) = changed_regions(bundle, i) {
                 text.head = if text.head.is_empty() {
-                    format!("[changed: {changed}]")
+                    format!("(changed: {changed})")
                 } else {
-                    format!("[changed: {changed}] {}", text.head)
+                    format!("(changed: {changed}) {}", text.head)
                 };
             }
             if text.head.is_empty() && text.lines.is_empty() {
@@ -359,6 +366,9 @@ fn events(bundle: &ScrawlBundle) -> Vec<(u64, String)> {
             }
             // Window titles stay in scrawl.json; the summary names apps only.
             InteractionEvent::AppChange { t, app, .. } => Some((*t, format!("switched to {app}"))),
+            InteractionEvent::Scroll { dx, dy, .. } if dx.abs().max(dy.abs()) <= TINY_SCROLL => {
+                None
+            }
             other => event_text(other).map(|text| (other.timestamp_ms(), text)),
         };
         out.extend(line);
@@ -398,12 +408,16 @@ fn fold_repeats(items: Vec<(u64, String)>) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// A drag worth a line: one that names what it moved, or an unnamed one that went far.
+/// A drag worth a line: one that names what it moved or the text it crossed, or an unnamed one
+/// that went far.
 #[derive(Clone, Debug, PartialEq)]
 struct Drag {
     verb: &'static str,
     name: Option<String>,
     direction: String,
+    /// The text read off the screen where it crossed (`crate::screen_text`): a drag is not always
+    /// a selection, so it is worded as what it went across.
+    across: Option<String>,
 }
 
 fn drag_text(event: &InteractionEvent) -> Option<Drag> {
@@ -426,10 +440,19 @@ fn drag_text(event: &InteractionEvent) -> Option<Drag> {
             verb: "long-pressed",
             name: (!name.is_empty()).then(|| name.to_owned()),
             direction: String::new(),
+            across: None,
         });
     }
     let touch = button.as_deref() == Some("touch");
     let (dx, dy) = (x1 - x0, y1 - y0);
+    if let Some(text) = label.filter(|l| crate::screen_text::is_read(l)) {
+        return Some(Drag {
+            verb: if touch { "swiped" } else { "dragged" },
+            name: None,
+            direction: direction(dx, dy, 0.04),
+            across: Some(text.to_owned()),
+        });
+    }
     match label {
         Some(name) => {
             let lower = name.to_lowercase();
@@ -446,12 +469,14 @@ fn drag_text(event: &InteractionEvent) -> Option<Drag> {
                 },
                 name: Some(name.to_owned()),
                 direction: direction(dx, dy, 0.04),
+                across: None,
             })
         }
         None if dx.hypot(dy) >= MIN_DRAG => Some(Drag {
             verb: if touch { "swiped" } else { "dragged" },
             name: None,
             direction: direction(dx, dy, 0.04),
+            across: None,
         }),
         None => None,
     }
@@ -475,7 +500,10 @@ impl DragRun {
 
     fn joins(&self, drag: &Drag, t: u64) -> bool {
         let first = &self.drags[0];
-        first.verb == drag.verb && first.name == drag.name && t <= self.end + REPEAT_MS
+        first.verb == drag.verb
+            && first.name == drag.name
+            && first.across == drag.across
+            && t <= self.end + REPEAT_MS
     }
 
     fn add(&mut self, drag: Drag, end: u64) {
@@ -500,6 +528,10 @@ impl DragRun {
             } else if !same_way {
                 text.push_str(" back and forth");
             }
+        }
+        if let Some(crossed) = &first.across {
+            text.push_str(" across ");
+            text.push_str(crossed);
         }
         if count > 1 && first.verb != "scrubbed" {
             text.push_str(&format!(" ×{count}"));
@@ -596,12 +628,19 @@ fn one_line(raw: &str) -> String {
 }
 
 /// Ordinary app windows appearing and disappearing between window-log snapshots, by app name.
+/// Untitled windows and thin bars come and go as the pointer moves, so they are left out.
 fn window_changes(snapshots: &[WindowSnapshot]) -> Vec<(u64, String)> {
     let normal = |snapshot: &WindowSnapshot| -> Vec<(u32, String)> {
         snapshot
             .windows
             .iter()
-            .filter(|w| w.layer == 0 && w.regular && w.app != "Scrawl")
+            .filter(|w| {
+                w.layer == 0
+                    && w.regular
+                    && w.app != "Scrawl"
+                    && !w.title.trim().is_empty()
+                    && w.bounds[2].min(w.bounds[3]) >= MIN_WINDOW_SIDE
+            })
             .map(|w| (w.id, w.app.clone()))
             .collect()
     };
@@ -915,6 +954,7 @@ mod tests {
             cursor: Vec::new(),
             autocrop: None,
             destination: None,
+            page_url: None,
         }
     }
 
@@ -1108,6 +1148,14 @@ mod tests {
             drag(3_200, 0.56),
             drag(3_500, 0.8),
             drag(4_000, 0.9),
+            InteractionEvent::Scroll {
+                t: 4_200,
+                x: 0.5,
+                y: 0.5,
+                dx: 0.0,
+                dy: 2.0,
+                label: None,
+            },
         ];
         let window = |id, title: &str| WindowEntry {
             id,
@@ -1123,10 +1171,21 @@ mod tests {
             layer: 25,
             ..window(9, "Hex")
         };
+        // Chrome's link preview: an untitled bar along the bottom of the page.
+        let link_preview = WindowEntry {
+            app: "Google Chrome".into(),
+            bounds: [0, 900, 300, 22],
+            ..window(5, "")
+        };
+        let toast = WindowEntry {
+            app: "Messages".into(),
+            bounds: [0, 0, 400, 34],
+            ..window(6, "Quick Replies")
+        };
         b.windows = vec![
             WindowSnapshot {
                 t: 0,
-                windows: vec![window(1, "Secret plans"), overlay],
+                windows: vec![window(1, "Secret plans"), overlay, link_preview, toast],
             },
             WindowSnapshot {
                 t: 4_800,
@@ -1148,6 +1207,11 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("Secret") && !all.contains("Hex"), "{all}");
+        assert!(
+            !all.contains("Google Chrome") && !all.contains("Messages"),
+            "untitled windows and thin bars are left out: {all}"
+        );
+        assert!(!all.contains("scrolled"), "a nudge is not a scroll: {all}");
     }
 
     #[test]
@@ -1173,7 +1237,7 @@ mod tests {
             ..Default::default()
         });
         let texts = keyframe_texts(&b);
-        assert_eq!(texts[0].head, "[changed: the whole screen]");
+        assert_eq!(texts[0].head, "(changed: the whole screen)");
         assert_eq!(
             texts[1].head, "scene changed",
             "unnamed regions aren't listed"
@@ -1247,6 +1311,98 @@ mod tests {
     }
 
     #[test]
+    fn text_read_off_the_screen_names_marks_and_what_a_drag_went_across() {
+        let mut b = bundle(
+            Vec::new(),
+            vec![keyframe(1, 9_000, KeyframeReason::Mark, "")],
+        );
+        b.strokes = vec![Stroke {
+            on: Some("text “Hold ⇧ (Shift) and move the mouse”".into()),
+            ..stroke(1_000, 0.1, 0.2)
+        }];
+        b.marks = crate::sketch::marks_of(&b.strokes);
+        b.marks[0].frame = Some("frames/frame-01.png".into());
+        let drag = |t, x1, text: &str| InteractionEvent::Drag {
+            t,
+            t1: t + 700,
+            x0: 0.31,
+            y0: 0.59,
+            x1,
+            y1: 0.61,
+            label: Some(text.into()),
+            button: None,
+            path: Vec::new(),
+        };
+        let sentence = "text “They'd work out most of it…”";
+        b.events = vec![
+            drag(5_000, 0.62, sentence),
+            drag(5_900, 0.62, sentence),
+            // Too short to list unnamed, but it crossed text.
+            drag(8_000, 0.33, "text “Do”"),
+        ];
+        let text = &keyframe_texts(&b)[0];
+        let lines: Vec<&str> = text.lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            lines,
+            [
+                "✎ 0:01 underlined text “Hold ⇧ (Shift) and move the mouse”",
+                "· 0:05 dragged right across text “They'd work out most of it…” ×2",
+                "· 0:08 dragged across text “Do”",
+            ],
+            "{text:?}"
+        );
+        assert_eq!(
+            crate::sketch::describe_event(&b.events[0]),
+            "dragged right across text “They'd work out most of it…” (x 0.31, y 0.59 → x 0.62, y 0.61)"
+        );
+    }
+
+    #[test]
+    fn an_input_field_named_by_its_kind_is_not_quoted() {
+        let mut b = bundle(
+            Vec::new(),
+            vec![keyframe(1, 9_000, KeyframeReason::Mark, "")],
+        );
+        b.strokes = vec![Stroke {
+            on: Some("search field".into()),
+            ..stroke(1_000, 0.1, 0.2)
+        }];
+        b.marks = crate::sketch::marks_of(&b.strokes);
+        b.marks[0].frame = Some("frames/frame-01.png".into());
+        let drag = |label: &str| InteractionEvent::Drag {
+            t: 5_000,
+            t1: 5_500,
+            x0: 0.2,
+            y0: 0.5,
+            x1: 0.6,
+            y1: 0.5,
+            label: Some(label.into()),
+            button: None,
+            path: Vec::new(),
+        };
+        b.events = vec![drag("secure text field")];
+        let text = &keyframe_texts(&b)[0];
+        let lines: Vec<&str> = text.lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            lines,
+            [
+                "✎ 0:01 underlined search field",
+                "· 0:05 dragged secure text field right",
+            ],
+            "{text:?}"
+        );
+        assert!(b.marks[0].description.ends_with(" over search field"));
+        // Every other label renders as before.
+        assert_eq!(quote_label("Header"), "“Header”");
+        assert_eq!(quote_label("button “Area”"), "button “Area”");
+        assert_eq!(
+            quote_label("<div.capsule> in Pill"),
+            "<div.capsule> in Pill"
+        );
+        assert_eq!(quote_label("text field “Search”"), "text field “Search”");
+    }
+
+    #[test]
     fn speech_without_word_times_stays_whole() {
         let mut b = bundle(
             Vec::new(),
@@ -1281,7 +1437,7 @@ mod tests {
         let on = crate::sketch::summary_markdown_with(&b, dir, true);
         assert!(!off.contains("⌘K"), "{off}");
         assert!(
-            on.contains("- #1 (0:01)\n  · 0:00 pressed ⌘K “Look here.”\n"),
+            on.contains("#1 0:01\n· 0:00 pressed ⌘K “Look here.”\n"),
             "{on}"
         );
     }

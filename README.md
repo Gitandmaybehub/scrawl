@@ -4,7 +4,7 @@ Show an agent a problem instead of describing it.
 
 **Drawings and speech in this fork.** Circle one thing, talk about it, then draw on another part of the same screen. Scrawl saves separate numbered pictures and puts the words you said with each one. Quick, nearby strokes such as an arrow and its head can stay together. Choose **Open Latest Capture** and then **Keyframes** to read the words under each picture, or paste as usual. Existing captures stay as recorded. Use `scrawl reprocess` with a new output folder to rebuild one while its video and audio are available.
 
-> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
+> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). The text it pastes for an agent is shorter and plainer, names the web page a browser capture ended on, names the nearest text when a drawing sits beside it, and reports scrolls the right way round (see [`docs/keyframes-and-text.md`](docs/keyframes-and-text.md)). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
 
 Press a shortcut (`⌥⇧S`) and Scrawl starts recording the screen. Talk, click around, draw on it, and press `⌥⇧S` again to finish. Scrawl records the screen, your voice, and your marks, then packs them into a compact bundle: a contact sheet of annotated keyframes (`contact-sheet.png`), individual full-resolution keyframes (`frames/frame-XX.png`), a time-aligned transcript and interaction timeline (`summary.md`), and a structured manifest (`scrawl.json`).
 
@@ -278,7 +278,7 @@ Scrawl picks the session in this order:
 3. Otherwise the capture is copied to the clipboard only, as before.
 
 The destination is recorded in `scrawl.json` (`destination: {session, title, via: "sdk" |
-"localhost", url, directory}`) and on the second line of `summary.md`
+"localhost", url, directory}`) and on a line near the top of `summary.md`
 (`For session: SCRAWL (ses_…) · page http://localhost:5173/`). `scrawl send` without `--session`
 sends to it again, and refuses a different `--session` unless you pass `--reroute`.
 
@@ -328,7 +328,7 @@ The bundle then has:
 - `frames/frame-XX.png` and `contact-sheet.png`: cropped from the full-resolution frames (Screen
   keyframes are decoded from the 2560 px wide recording), with the ink and keyframe numbers redrawn at the crop's scale;
 - `frames-full/frame-XX.png` and `contact-sheet-full.png`: the uncropped versions;
-- one line in `summary.md`, e.g. `Cropped to: Ghostty + Safari (full frames in frames-full/)`;
+- a note in `summary.md` that the frames are cropped and the whole screen is in `frames-full/`;
 - `autocrop` in `scrawl.json`: each keyframe's crop in points, its kind and reason, and the
   changed regions that fed it.
 
@@ -605,12 +605,13 @@ The bundle keeps them as `context`, `contextChanges`, and `screens` spans (`{t0,
 `summary.md` (and the prompt queued into OpenCode) shows them:
 
 ```
-[scrawl 0:25 · iPhone · OpenCode 1.4 (354) · /…/20261014-101500.scrawl]
-Open contact-sheet.png and frames/ in that folder before changing anything: the marks and words only make sense on the images, which can show more than the text does.
+Scrawl 0:25 · iPhone · OpenCode 1.4 (354)
+Files: /…/20261014-101500.scrawl
+Look at contact-sheet.png and frames/ before changing anything, since the marks only make sense on the pictures.
 Screen: Sessions · server: studio · session: ses_3f…
-- #1 (0:01) “So here.”
-- #3 (0:08) ⟨Settings › Experimental⟩ [tapped “Back”] “Go back.”
-  · 0:09 server → mini
+#1 0:01 “So here.”
+#3 0:08 ⟨Settings › Experimental⟩ (tapped “Back”) “Go back.”
+· 0:09 server → mini
 ```
 
 ### Headless ingest server (`scrawl serve`)

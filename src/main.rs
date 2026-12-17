@@ -41,6 +41,7 @@ mod recover;
 mod render;
 mod retention;
 mod routing;
+mod screen_text;
 mod screens;
 mod settings;
 mod settings_window;
@@ -666,6 +667,8 @@ pub struct StageTimings {
     pub audio_ms: Option<u64>,
     pub candidates_ms: Option<u64>,
     pub transcribe_ms: Option<u64>,
+    /// Reading the text under marks and drags (`screen_text`), alongside transcription.
+    pub text_ms: Option<u64>,
 }
 
 /// Pre-rendered keyframe visuals and encoded PNGs computed while transcription is running.
@@ -904,12 +907,15 @@ pub fn finalize_capture_bundle(
             note: note.clone(),
             windows: activity.windows.clone(),
             cursor: activity.cursor.clone(),
+            page_url: activity.page_url.clone(),
         },
     );
     let crop_settings = (target.mode == CaptureMode::Display)
         .then(autocrop::Settings::configured)
         .flatten();
-    let ((transcript, transcribe_ms), (predecoded, prepared)) = std::thread::scope(|scope| {
+    // Text under marks and drags is read alongside transcription, so it adds no wait of its own
+    // unless it outlasts it.
+    let ((transcript, transcribe_ms), (predecoded, prepared), read) = std::thread::scope(|scope| {
         let transcribe_handle = scope.spawn(|| {
             let t0 = std::time::Instant::now();
             let tr = transcribe::transcribe(
@@ -917,6 +923,12 @@ pub fn finalize_capture_bundle(
                 recorded_audio.as_ref(),
             );
             (tr, t0.elapsed().as_millis() as u64)
+        });
+        let text_handle = screen_text::enabled().then(|| {
+            scope.spawn(|| {
+                let movie = video_path.as_deref();
+                screen_text::read(movie, video_offset_ms, &target.frame, &strokes, &events)
+            })
         });
         let pre = if let Some(ref movie) = video_path
             && !frames.is_empty()
@@ -964,8 +976,13 @@ pub fn finalize_capture_bundle(
         } else {
             (Vec::new(), None)
         };
-        (transcribe_handle.join().unwrap(), pre)
+        let text = text_handle.and_then(|h| h.join().ok().flatten());
+        (transcribe_handle.join().unwrap(), pre, text)
     });
+    let (mut strokes, mut events) = (strokes, events);
+    if let Some(found) = &read {
+        found.apply(&mut strokes, &mut events);
+    }
 
     let built = build_bundle_from_parts(
         bundle_dir,
@@ -988,6 +1005,7 @@ pub fn finalize_capture_bundle(
                 started_at: Some(started_at),
                 stop_ms,
                 transcribe_ms: Some(transcribe_ms),
+                text_ms: read.as_ref().map(|found| found.ms),
                 ..StageTimings::default()
             },
             ..SourceExtras::default()
@@ -1026,16 +1044,27 @@ pub fn rebuild_screen_bundle_with(
         None
     };
     let offset = old.video_offset_ms;
-    let ((transcript, transcribe_ms), joined) = std::thread::scope(|scope| {
+    let (mut strokes, mut events) = (old.strokes, old.events);
+    let ((transcript, transcribe_ms), joined, read) = std::thread::scope(|scope| {
         let frames = scope.spawn(|| {
             let t0 = std::time::Instant::now();
             let res = (media.frames)(&video, helper::FrameTimes::Every(220), 640);
             (res, t0.elapsed().as_millis() as u64)
         });
+        let text = screen_text::enabled().then(|| {
+            scope.spawn(|| {
+                screen_text::read(Some(video.as_path()), offset, &old.target.frame, &strokes, &events)
+            })
+        });
         let t0 = std::time::Instant::now();
         let tr = (media.transcribe)(recorded.as_ref().map(|_| wav.as_path()), recorded.as_ref());
-        ((tr, t0.elapsed().as_millis() as u64), frames.join())
+        let heard = (tr, t0.elapsed().as_millis() as u64);
+        let text = text.and_then(|h| h.join().ok().flatten());
+        (heard, frames.join(), text)
     });
+    if let Some(found) = &read {
+        found.apply(&mut strokes, &mut events);
+    }
     let (frames, candidates_ms) = joined.map_err(|_| anyhow::anyhow!("Frame decoding panicked"))?;
     let mut frames = frames?;
     for frame in &mut frames {
@@ -1050,8 +1079,8 @@ pub fn rebuild_screen_bundle_with(
         old.target,
         old.duration_ms,
         frames,
-        old.strokes,
-        old.events,
+        strokes,
+        events,
         transcript,
         Some(video),
         old.note,
@@ -1059,6 +1088,7 @@ pub fn rebuild_screen_bundle_with(
             activity: windows::ActivityLog {
                 windows: old.windows,
                 cursor: old.cursor,
+                page_url: old.page_url,
                 ..Default::default()
             },
             full_frames,
@@ -1068,6 +1098,7 @@ pub fn rebuild_screen_bundle_with(
                 started_at: Some(started_at),
                 candidates_ms: Some(candidates_ms),
                 transcribe_ms: Some(transcribe_ms),
+                text_ms: read.as_ref().map(|found| found.ms),
                 ..Default::default()
             },
             ..SourceExtras::default()
@@ -1287,6 +1318,7 @@ pub fn build_bundle_from_parts(
         cursor: extras.activity.cursor,
         autocrop,
         destination: None,
+        page_url: extras.activity.page_url,
     };
     let summary = summary_markdown(&bundle, bundle_dir);
 
@@ -1362,6 +1394,9 @@ pub fn build_bundle_from_parts(
     }
     if let Some(ms) = extras.timings.transcribe_ms {
         parts.push(format!("transcribe {ms}ms"));
+    }
+    if let Some(ms) = extras.timings.text_ms {
+        parts.push(format!("text {ms}ms"));
     }
     parts.extend([
         format!("select {select_ms}ms"),
@@ -1674,9 +1709,19 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_secs(duration.max(1)));
             drop(playback);
             let recording = session.stop();
-            let activity = window_log
+            let mut activity = window_log
                 .map(windows::WindowLogger::stop)
                 .unwrap_or_default();
+            if cfg!(target_os = "macos") {
+                let front = (target.mode != CaptureMode::Window)
+                    .then(capture::frontmost_app_info)
+                    .flatten()
+                    .and_then(|(_, _, id)| id);
+                activity.page_url =
+                    routing::capture_url(front.as_deref(), target.bundle_id.as_deref())
+                        .as_deref()
+                        .and_then(routing::page_address);
+            }
             let recorded_audio = audio.and_then(|a| a.stop().ok());
             let (_dir, _bundle, summary) = finalize_capture_bundle(
                 &bundle_dir,
@@ -1836,6 +1881,7 @@ fn main() -> Result<()> {
                         let mut iter_activity = windows::ActivityLog {
                             windows: old.windows.clone(),
                             cursor: old.cursor.clone(),
+                            page_url: old.page_url.clone(),
                             ..Default::default()
                         };
                         let iter_wav = wav_bytes.clone();
@@ -1938,6 +1984,7 @@ fn main() -> Result<()> {
                         note: old.note,
                         windows: old.windows,
                         cursor: old.cursor,
+                        page_url: old.page_url,
                     },
                 )?
             };

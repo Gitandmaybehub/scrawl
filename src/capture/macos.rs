@@ -1552,10 +1552,12 @@ fn mouse_event(
             }
         }
         EVENT_SCROLL_WHEEL => {
+            // macOS counts toward the top (and left) of the page as positive; a `Scroll` counts
+            // toward the bottom and right, so a scroll down the page reads "scrolled down".
             let dy =
-                unsafe { CGEventGetIntegerValueField(event, SCROLL_WHEEL_DELTA_AXIS_1) } as f32;
+                -(unsafe { CGEventGetIntegerValueField(event, SCROLL_WHEEL_DELTA_AXIS_1) } as f32);
             let dx =
-                unsafe { CGEventGetIntegerValueField(event, SCROLL_WHEEL_DELTA_AXIS_2) } as f32;
+                -(unsafe { CGEventGetIntegerValueField(event, SCROLL_WHEEL_DELTA_AXIS_2) } as f32);
             if (dx.abs() > 0.0 || dy.abs() > 0.0) && !on_scrawl(loc.x, loc.y) {
                 let (nx, ny, _, _) = telemetry.normalize_point(loc.x, loc.y);
                 telemetry
