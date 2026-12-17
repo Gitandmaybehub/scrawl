@@ -367,11 +367,22 @@
       "id": "screen-text",
       "group": "agent",
       "name": "Text under marks",
-      "says": "Reads the text under a mark or drag with Vision when Accessibility can't name it (with agentContext).",
-      "status": "review:#56",
+      "says": "Reads the text under a mark or drag with Vision when Accessibility can't name it, or the nearest line as near text when a mark sits beside it (with agentContext).",
+      "status": "experiment:agentContext",
       "platforms": ["mac"],
       "added": "2026-10-21",
-      "pr": 56
+      "pr": 56,
+      "docs": ["docs/keyframes-and-text.md"]
+    },
+    {
+      "id": "page-address",
+      "group": "agent",
+      "name": "Page address in the paste",
+      "says": "A capture that ends on a browser tab names its address on the first line, without logins, fragments or private or long queries.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-17",
+      "docs": ["docs/keyframes-and-text.md"]
     },
     {
       "id": "apple-speech",

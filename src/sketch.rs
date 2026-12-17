@@ -492,10 +492,21 @@ pub fn describe_mark(mark: &Mark) -> String {
     text
 }
 
+/// What `crate::ax` names an unlabelled input field by (its kind alone, so its typed value is
+/// never read): shown unquoted, as a kind rather than text on the screen.
+pub(crate) const FIELD_NAMES: [&str; 5] = [
+    "secure text field",
+    "text field",
+    "text area",
+    "combo box",
+    "search field",
+];
+
 /// A label in curly quotes, unless it already quotes its own parts (`button “Area” #area` from
-/// `crate::ax`, `<div.capsule> in Pill (src/Pill.tsx:42)` from `crate::page`).
+/// `crate::ax`, `<div.capsule> in Pill (src/Pill.tsx:42)` from `crate::page`) or is an input
+/// field's kind alone (`search field`).
 pub(crate) fn quote_label(label: &str) -> String {
-    if label.contains('“') || label.starts_with('<') {
+    if label.contains('“') || label.starts_with('<') || FIELD_NAMES.contains(&label) {
         label.to_owned()
     } else {
         format!("“{label}”")
@@ -650,22 +661,22 @@ pub fn describe_event(event: &InteractionEvent) -> String {
             {
                 format!("long-pressed “{target}” ({})", at([*x0, *y0]))
             } else {
-                format!(
-                    "{}{} {} ({} → {})",
-                    if button.as_deref() == Some("touch") {
-                        "swiped"
-                    } else {
-                        "dragged"
-                    },
-                    label
-                        .as_ref()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| format!(" {}", quote_label(s)))
-                        .unwrap_or_default(),
-                    direction(x1 - x0, y1 - y0, 0.04),
-                    at([*x0, *y0]),
-                    at([*x1, *y1])
-                )
+                let verb = if button.as_deref() == Some("touch") {
+                    "swiped"
+                } else {
+                    "dragged"
+                };
+                let label = label.as_deref().filter(|s| !s.is_empty());
+                let way = direction(x1 - x0, y1 - y0, 0.04);
+                let (from, to) = (at([*x0, *y0]), at([*x1, *y1]));
+                match label {
+                    // Text read off the screen is what the drag went across, not what it moved.
+                    Some(text) if crate::screen_text::is_read(text) => {
+                        format!("{verb} {way} across {text} ({from} → {to})")
+                    }
+                    Some(name) => format!("{verb} {} {way} ({from} → {to})", quote_label(name)),
+                    None => format!("{verb} {way} ({from} → {to})"),
+                }
             }
         }
         InteractionEvent::Scroll { dx, dy, label, .. } => match label.as_deref() {
@@ -759,7 +770,19 @@ fn context_value(raw: &str) -> String {
 }
 
 /// Agents given only the text fix what was said and skip the pictures, missing what only shows there.
-pub const LOOK_AT_IMAGES: &str = "Open contact-sheet.png and frames/ in that folder before changing anything: the marks and words only make sense on the images, which can show more than the text does.";
+pub const LOOK_AT_IMAGES: &str = "Look at contact-sheet.png and frames/ before changing anything, since the marks only make sense on the pictures.";
+
+/// `LOOK_AT_IMAGES`, saying where the whole screen is when the frames are cropped.
+fn look_at_images(crop: Option<&crate::model::AutocropInfo>) -> String {
+    match crop {
+        Some(crop) => LOOK_AT_IMAGES.replacen(
+            "frames/",
+            &format!("frames/ (cropped, whole screen in {}/)", crop.full_frames),
+            1,
+        ),
+        None => LOOK_AT_IMAGES.to_owned(),
+    }
+}
 
 pub fn summary_markdown(bundle: &ScrawlBundle, bundle_dir: &std::path::Path) -> String {
     let agent_context = crate::handoff::experiment(crate::handoff::AGENT_CONTEXT);
@@ -802,11 +825,13 @@ pub fn summary_markdown_with(
             }
         }
     }
-    let mut out = format!(
-        "[scrawl {} · {target} · {}]\n",
-        format_clock(bundle.duration_ms),
-        bundle_dir.display()
-    );
+    // Plain lines: a chat box that turns pasted text into Markdown escapes a line starting with
+    // `[`, `-`, `#` or spaces, and every escape costs the agent tokens.
+    let mut out = format!("Scrawl {} · {target}", format_clock(bundle.duration_ms));
+    if let Some(url) = &bundle.page_url {
+        out.push_str(&format!(" · {url}"));
+    }
+    out.push_str(&format!("\nFiles: {}\n", bundle_dir.display()));
     if let Some(dest) = &bundle.destination {
         let title = if dest.title.is_empty() {
             &dest.session
@@ -814,13 +839,13 @@ pub fn summary_markdown_with(
             &dest.title
         };
         out.push_str(&format!("For session: {title} ({})", dest.session));
-        if let Some(url) = &dest.url {
+        if let Some(url) = dest.url.as_ref().filter(|_| bundle.page_url.is_none()) {
             out.push_str(&format!(" · page {url}"));
         }
         out.push('\n');
     }
     if !bundle.keyframes.is_empty() {
-        out.push_str(LOOK_AT_IMAGES);
+        out.push_str(&look_at_images(bundle.autocrop.as_ref()));
         out.push('\n');
     }
     // The screen at the start and the app's own values, on one line.
@@ -843,12 +868,6 @@ pub fn summary_markdown_with(
         && !note.trim().is_empty()
     {
         out.push_str(&format!("Note: {}\n", note.trim()));
-    }
-    if let Some(crop) = &bundle.autocrop {
-        out.push_str(&format!(
-            "Cropped to: {} (full frames in {}/)\n",
-            crop.label, crop.full_frames
-        ));
     }
     if let Some(missing) = &bundle.transcript.missing
         && bundle.transcript.text.trim().is_empty()
@@ -895,12 +914,12 @@ pub fn summary_markdown_with(
                 format!(" {}", text.head)
             };
             out.push_str(&format!(
-                "- #{} ({}){screen_marker}{flag_marker}{head}\n",
+                "#{} {}{screen_marker}{flag_marker}{head}\n",
                 frame.index,
                 format_clock(frame.t)
             ));
             for line in text.lines {
-                out.push_str(&format!("  {line}\n"));
+                out.push_str(&format!("{line}\n"));
             }
         }
     } else if !bundle.keyframes.is_empty() {
@@ -908,7 +927,7 @@ pub fn summary_markdown_with(
         let first_t = bundle.keyframes[0].t;
         for (t, label) in &app_events {
             if *t < first_t {
-                out.push_str(&format!("  · {} {label}\n", format_clock(*t)));
+                out.push_str(&format!("· {} {label}\n", format_clock(*t)));
             }
         }
         let mut shown_screen = start_screen;
@@ -943,10 +962,10 @@ pub fn summary_markdown_with(
             match (said, shared_words) {
                 (Some(_), Some(words)) => {
                     let quotes = crate::keyframes::mark_quotes(&shown, words);
-                    out.push_str(&format!("- #{} ({clock}){screen_marker}\n", frame.index));
+                    out.push_str(&format!("#{} {clock}{screen_marker}\n", frame.index));
                     for (n, (mark, quote)) in shown.iter().zip(quotes).enumerate() {
                         let label = crate::agent_context::mark_label(mark, Some(n + 1));
-                        out.push_str(&format!("  {label}"));
+                        out.push_str(&label);
                         if let Some(quote) = quote {
                             out.push_str(&format!(" “{quote}”"));
                         }
@@ -966,25 +985,25 @@ pub fn summary_markdown_with(
                         if compact.is_empty() {
                             String::new()
                         } else {
-                            format!(" [{compact}]")
+                            format!(" ({compact})")
                         }
                     } else {
                         String::new()
                     };
                     out.push_str(&format!(
-                        "- #{} ({clock}){screen_marker}{action_marker} “{said}”\n",
+                        "#{} {clock}{screen_marker}{action_marker} “{said}”\n",
                         frame.index
                     ));
                 }
                 (None, _) => out.push_str(&format!(
-                    "- #{} ({clock}){screen_marker}{flag_marker} {}\n",
+                    "#{} {clock}{screen_marker}{flag_marker} {}\n",
                     frame.index, frame.event
                 )),
             }
             let next = bundle.keyframes.get(i + 1).map_or(u64::MAX, |k| k.t);
             for (t, label) in &app_events {
                 if (*t < next || i + 1 == bundle.keyframes.len()) && *t >= frame.t {
-                    out.push_str(&format!("  · {} {label}\n", format_clock(*t)));
+                    out.push_str(&format!("· {} {label}\n", format_clock(*t)));
                 }
             }
         }
@@ -2282,6 +2301,7 @@ mod tests {
             cursor: Vec::new(),
             autocrop: None,
             destination: None,
+            page_url: None,
         };
         let tl = timeline(&bundle).join("\n");
         assert!(tl.find("0:03 “").unwrap() < tl.find("0:04 · pressed").unwrap());
@@ -2289,10 +2309,36 @@ mod tests {
         assert!(tl.contains("— frame #1"));
 
         let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/test"));
-        assert!(summary.starts_with("[scrawl 0:14 · App “Window” · /recordings/test]"));
+        assert!(summary.starts_with("Scrawl 0:14 · App “Window”\nFiles: /recordings/test\n"));
         assert!(summary.contains("Note: Simplify it."));
-        assert!(summary.contains("- #1 (0:05) “This row is too dense.”"));
+        assert!(summary.contains("\n#1 0:05 “This row is too dense.”"));
         assert!(!summary.contains("No transcript"));
+
+        // A browser capture names its page; cropped frames say where the whole screen is.
+        let mut page = bundle.clone();
+        page.page_url = Some("https://example.com/book".into());
+        page.autocrop = Some(crate::model::AutocropInfo {
+            label: "the activity in App".into(),
+            full_frames: "frames-full".into(),
+            ..Default::default()
+        });
+        let summary = summary_markdown(&page, std::path::Path::new("/recordings/test"));
+        assert!(
+            summary.starts_with(
+                "Scrawl 0:14 · App “Window” · https://example.com/book\n\
+                 Files: /recordings/test\n\
+                 Look at contact-sheet.png and frames/ (cropped, whole screen in frames-full/) \
+                 before changing anything"
+            ),
+            "{summary}"
+        );
+        // No line starts with what a Markdown chat box would escape.
+        for line in summary.lines() {
+            assert!(
+                !line.starts_with(['[', '-', ' ', '>', '+', '*', '|', '<']),
+                "{line}"
+            );
+        }
 
         // Audio but no speech model yet: the summary says so instead of staying quiet.
         let mut silent = bundle.clone();
@@ -2359,13 +2405,14 @@ mod tests {
         assert_eq!(
             summary,
             format!(
-                "[scrawl 0:14 · iPhone · dev.example.App (42) · /recordings/phone]\n\
+                "Scrawl 0:14 · iPhone · dev.example.App (42)\n\
+                 Files: /recordings/phone\n\
                  {LOOK_AT_IMAGES}\n\
-                 \x20 · 0:01 app: launched\n\
-                 - #1 (0:05) “This row is too dense.”\n\
-                 \x20 · 0:06 app: rest started\n\
-                 - #2 (0:09) ⚑ flagged this moment\n\
-                 \x20 · 0:09 app: Done tapped\n"
+                 · 0:01 app: launched\n\
+                 #1 0:05 “This row is too dense.”\n\
+                 · 0:06 app: rest started\n\
+                 #2 0:09 ⚑ flagged this moment\n\
+                 · 0:09 app: Done tapped\n"
             )
         );
         assert!(
@@ -2399,7 +2446,7 @@ mod tests {
         });
         let summary_with_action =
             summary_markdown(&phone, std::path::Path::new("/recordings/phone"));
-        assert!(summary_with_action.contains("- #3 (0:11) [swiped up] “And then I scroll up.”"));
+        assert!(summary_with_action.contains("\n#3 0:11 (swiped up) “And then I scroll up.”"));
     }
 
     #[test]
@@ -2482,14 +2529,15 @@ mod tests {
         assert_eq!(
             summary,
             format!(
-                "[scrawl 0:25 · iPhone · OpenCode 1.4 (354) · /recordings/phone]\n\
+                "Scrawl 0:25 · iPhone · OpenCode 1.4 (354)\n\
+                 Files: /recordings/phone\n\
                  {LOOK_AT_IMAGES}\n\
                  Screen: Sessions · server: studio · session: {session}\n\
-                 - #1 (0:01) “So here.”\n\
-                 - #2 (0:03) tapped “Settings” (x 0.10, y 0.90)\n\
-                 - #3 (0:08) ⟨Settings › Experimental⟩ [tapped “Back”] “Go back.”\n\
-                 \x20 · 0:09 server → mini\n\
-                 - #4 (0:20) “Done.”\n"
+                 #1 0:01 “So here.”\n\
+                 #2 0:03 tapped “Settings” (x 0.10, y 0.90)\n\
+                 #3 0:08 ⟨Settings › Experimental⟩ (tapped “Back”) “Go back.”\n\
+                 · 0:09 server → mini\n\
+                 #4 0:20 “Done.”\n"
             )
         );
 
@@ -2500,7 +2548,7 @@ mod tests {
         bundle.device.as_mut().unwrap().app_short_version = None;
         let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/phone"));
         assert!(summary.starts_with(&format!(
-            "[scrawl 0:25 · iPhone · OpenCode (354) · /recordings/phone]\n{LOOK_AT_IMAGES}\n- #1 (0:01) “So here.”\n"
+            "Scrawl 0:25 · iPhone · OpenCode (354)\nFiles: /recordings/phone\n{LOOK_AT_IMAGES}\n#1 0:01 “So here.”\n"
         )));
     }
 }

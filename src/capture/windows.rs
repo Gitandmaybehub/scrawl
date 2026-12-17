@@ -791,8 +791,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 });
             } else if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
                 let delta = f32::from((event.mouseData >> 16) as u16 as i16) / 120.0;
+                // The wheel turned away from the user (up the page) is positive; a `Scroll` counts
+                // down the page as positive. A tilt right is positive in both.
                 let (dx, dy) = if message == WM_MOUSEWHEEL {
-                    (0.0, delta)
+                    (0.0, -delta)
                 } else {
                     (delta, 0.0)
                 };
