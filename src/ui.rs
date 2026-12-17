@@ -2816,6 +2816,16 @@ impl ScrawlCoordinator {
             .flatten();
         let captured = target.bundle_id.clone();
         let finish_started = Instant::now();
+        // The page a browser capture ended on names it in the summary; it is read beside the
+        // rest of the finish and waited on only briefly.
+        let page = (screen && cfg!(target_os = "macos")).then(|| {
+            let (front, captured) = (front.clone(), captured.clone());
+            std::thread::spawn(move || {
+                crate::routing::capture_url(front.as_deref(), captured.as_deref())
+                    .as_deref()
+                    .and_then(crate::routing::page_address)
+            })
+        });
         let route = (screen && !smart).then(|| {
             let (front, captured) = (front.clone(), captured.clone());
             std::thread::spawn(move || {
@@ -2876,6 +2886,18 @@ impl ScrawlCoordinator {
                     });
                     activity.stop_started = Some(stop_started);
                     activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
+                    activity.page_url = page.and_then(|page| {
+                        let deadline = Instant::now() + Duration::from_millis(1_500);
+                        while !page.is_finished() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if page.is_finished() {
+                            page.join().ok().flatten()
+                        } else {
+                            scrawl_log("finish: the browser tab's address took too long; left out");
+                            None
+                        }
+                    });
                     let duration_ms = recording.duration_ms;
                     let finalized = crate::finalize_capture_bundle(
                         &bundle_dir,

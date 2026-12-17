@@ -542,7 +542,7 @@ impl Scene for BundleScene<'_> {
                         "summary.md  (time-aligned transcript + paths)"
                     </text>
                     <text x="1000" y="326" font-family={FONT_MONO} font-weight="400" font-size="26" fill={ACCENT_GREEN}>
-                        "[scrawl 0:32 · OpenCode]"
+                        "Scrawl 0:32 · OpenCode"
                     </text>
 
                     // Keyframe #1 Block
@@ -666,13 +666,13 @@ impl Scene for PasteScene {
                 <g opacity={step2_txt_op}>
                     <rect x="290" y="428" width="1340" height="320" rx="16" fill="#12141a" stroke="#282d38" stroke-width="1.5" />
                     <text x="325" y="478" font-family={FONT_MONO} font-weight="400" font-size="24" fill={ACCENT_GREEN}>
-                        "[scrawl 0:32 · OpenCode]   ← 2nd ⌘V (160ms later) inserts aligned text"
+                        "Scrawl 0:32 · OpenCode   ← 2nd ⌘V (160ms later) inserts aligned text"
                     </text>
                     <text x="325" y="532" font-family={FONT_MONO} font-weight="400" font-size="23" fill={TEXT_WHITE}>
-                        "- [#1 · 0:15] clicked (x 0.44, y 0.40) — “As I drag between these session tabs…”"
+                        "#1 0:15 clicked (x 0.44, y 0.40) “As I drag between these session tabs…”"
                     </text>
                     <text x="325" y="582" font-family={FONT_MONO} font-weight="400" font-size="23" fill={TEXT_WHITE}>
-                        "- [#2 · 0:17] marked region x 0.41–0.44 — “It would be nice if it always highlighted…”"
+                        "#2 0:17 marked “It would be nice if it always highlighted…”"
                     </text>
                     <text x="325" y="642" font-family={FONT_MONO} font-weight="400" font-size="21" fill={TEXT_MUTED}>
                         "Video: ~/Library/Application Support/scrawl/captures/…/recording.mp4"
