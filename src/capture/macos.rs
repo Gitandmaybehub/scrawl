@@ -1807,13 +1807,20 @@ const PEN_TAP_MASK: u64 = (1 << EVENT_LEFT_MOUSE_DOWN)
 const DOUBLE_CLICK_MS: u64 = 600;
 const DOUBLE_CLICK_PT: f64 = 8.0;
 
-/// A left click that didn't move: when it was let go, where it went down, and which click of a
-/// run it was (1 single, 2 double…).
+/// How long after a left double click is let go a new left press near it still goes to the app
+/// below, and how far (points) from it: double click a thing, let go, then press it and drag.
+/// Recorded tries (2026-12-16) pressed again 1.4 to 4.5 s after the double click.
+const GRAB_AFTER_DOUBLE_MS: u64 = 5_000;
+const GRAB_AFTER_DOUBLE_PT: f64 = 40.0;
+
+/// A left click that didn't move: when it was let go, where it went down, which click of a run
+/// it was (1 single, 2 double…), and whether it reached the app below (a double click's click).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct StillClick {
     t_ms: u64,
     at: CGPoint,
     count: i64,
+    reached_app: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1828,8 +1835,9 @@ struct Pen {
     moved: bool,
     /// The press's own click state, or for a grab the one the app below is given.
     click_state: i64,
-    /// The second (or later) press of a left double click: the app below gets its press, drags
-    /// and release, so holding it drags what is under the pointer. It never inks.
+    /// The second (or later) press of a left double click, or a left press soon after a double
+    /// click and near it: the app below gets its press, drags and release, so holding it drags
+    /// what is under the pointer. It never inks.
     grab: bool,
 }
 
@@ -1938,7 +1946,9 @@ enum PenStep {
 /// other button's events pass through. `last_click` and `now_ms` count still left clicks: a
 /// left press soon after one and close by is a grab, which the app below gets as the run's
 /// previous count (the second press as one click, the third as the second of a double click, and
-/// so on). A still grab goes on with the run. A grab that moved, a stroke or a right click ends it.
+/// so on). A left press a little later and a little further from a still grab (a double click let
+/// go) is a grab too, which the app below gets as a fresh press. A still grab goes on with the
+/// run. A grab that moved, a stroke or a right click ends it.
 fn pen_step(
     pen: &mut Option<Pen>,
     last_click: &mut Option<StillClick>,
@@ -1961,18 +1971,23 @@ fn pen_step(
                 *last_click = None;
                 return PenStep::Pass;
             }
-            let run = last_click.filter(|last| {
+            let near = |last: &StillClick, ms: u64, pt: f64| {
                 button == 0
-                    && now_ms.saturating_sub(last.t_ms) <= DOUBLE_CLICK_MS
-                    && (loc.x - last.at.x).hypot(loc.y - last.at.y) <= DOUBLE_CLICK_PT
+                    && now_ms.saturating_sub(last.t_ms) <= ms
+                    && (loc.x - last.at.x).hypot(loc.y - last.at.y) <= pt
+            };
+            let run = last_click.filter(|last| near(last, DOUBLE_CLICK_MS, DOUBLE_CLICK_PT));
+            let after_double = last_click.filter(|last| {
+                last.reached_app && near(last, GRAB_AFTER_DOUBLE_MS, GRAB_AFTER_DOUBLE_PT)
             });
+            let grab_click_state = run.map(|last| last.count).or(after_double.map(|_| 1));
             let press = Pen {
                 button,
                 start: loc,
                 at: loc,
                 moved: false,
-                click_state: run.map_or(click_state, |last| last.count),
-                grab: run.is_some(),
+                click_state: grab_click_state.unwrap_or(click_state),
+                grab: grab_click_state.is_some(),
             };
             *pen = Some(press);
             if press.grab {
@@ -1999,6 +2014,7 @@ fn pen_step(
                     t_ms: now_ms,
                     at: p.start,
                     count: p.click_state + 1,
+                    reached_app: true,
                 });
                 PenStep::Grab(p.click_state)
             }
@@ -2016,6 +2032,7 @@ fn pen_step(
                     t_ms: now_ms,
                     at: p.start,
                     count: 1,
+                    reached_app: false,
                 });
                 PenStep::Swallow
             }
@@ -2194,8 +2211,8 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
         );
 
         // A plain press (not on Scrawl's own windows) can ink; a still click never does. Nor does
-        // a grab (a double click held), which the app below drags, even in the poll after it is
-        // let go, when the polled buttons can still read down.
+        // a grab (a double click held, or a press soon after a double click), which the app below
+        // drags, even in the poll after it is let go, when the polled buttons can still read down.
         if !(buttons[0] || buttons[1]) || cmd || ctrl || alt || tap_pen.is_some_and(|p| p.grab) {
             pen_press = None;
         } else if !pen_was_down && !telemetry.on_scrawl_window(loc.x, loc.y) {
@@ -2599,11 +2616,20 @@ mod tests {
             click(&mut s, 1_600, at(52.0, 51.0)),
             (PenStep::Grab(2), PenStep::Grab(2))
         );
-        // Too late, or too far away, starts over.
+        // Too late for the run, but soon after the double click and near it: a fresh click on the
+        // app below (`a_press_soon_after_a_double_click_drags_in_the_app_below`).
         let late = 1_601 + DOUBLE_CLICK_MS;
-        assert_eq!(click(&mut s, late, at(52.0, 51.0)), dead);
+        assert_eq!(
+            click(&mut s, late, at(52.0, 51.0)),
+            (PenStep::Grab(1), PenStep::Grab(1))
+        );
+        // Too far away starts over, and so does too late after a single click.
         assert_eq!(click(&mut s, 3_000, at(300.0, 51.0)), dead);
-        assert_eq!(click(&mut s, 3_200, at(300.0, 51.0)).0, PenStep::Grab(1));
+        assert_eq!(
+            click(&mut s, 3_001 + DOUBLE_CLICK_MS, at(300.0, 51.0)),
+            dead
+        );
+        assert_eq!(click(&mut s, 3_800, at(300.0, 51.0)).0, PenStep::Grab(1));
         // A stroke between two clicks starts over too. (One that starts on the click, soon after,
         // is a double click held: `a_double_click_held_and_dragged_drags_in_the_app_below`.)
         assert_eq!(click(&mut s, 5_000, at(10.0, 10.0)), dead);
@@ -2674,6 +2700,71 @@ mod tests {
         assert_eq!(
             pen_stroke_start(Some(drawing), None, (90.0, 10.0), false),
             Some((10.0, 10.0))
+        );
+    }
+
+    /// 2026-12-16 (his own tries after the fix above): he double clicks a thing, lets go, then
+    /// presses it again 1.4 to 4.5 s later and drags. That press reaches the app below as a fresh
+    /// press, so it drags there and never inks. Further away, or later, it draws as ever.
+    #[test]
+    fn a_press_soon_after_a_double_click_drags_in_the_app_below() {
+        type State = (Option<Pen>, Option<StillClick>);
+        let at = |x: f64, y: f64| CGPoint { x, y };
+        let step = |s: &mut State, t: u64, kind: u32, p: CGPoint| {
+            pen_step(&mut s.0, &mut s.1, t, kind, p, 1, || true)
+        };
+        let double_click = |s: &mut State, t: u64, p: CGPoint| {
+            for (dt, kind) in [
+                (0, EVENT_LEFT_MOUSE_DOWN),
+                (80, EVENT_LEFT_MOUSE_UP),
+                (160, EVENT_LEFT_MOUSE_DOWN),
+                (220, EVENT_LEFT_MOUSE_UP),
+            ] {
+                step(s, t + dt, kind, p);
+            }
+        };
+        // A hold and drag from `from` to `to` at `t` ms: what its press, drag and release were,
+        // and whether the pen inks it.
+        let drag = |s: &mut State, t: u64, from: CGPoint, to: CGPoint| {
+            let down = step(s, t, EVENT_LEFT_MOUSE_DOWN, from);
+            let dragged = step(s, t + 300, EVENT_LEFT_MOUSE_DRAGGED, to);
+            let inks = pen_stroke_start(s.0, None, (to.x, to.y), false).is_some();
+            let up = step(s, t + 600, EVENT_LEFT_MOUSE_UP, to);
+            (down, dragged, up, inks)
+        };
+        let dragged_below = (PenStep::Grab(1), PenStep::Grab(1), PenStep::Grab(1), false);
+        let drawn = (PenStep::Swallow, PenStep::Swallow, PenStep::Swallow, true);
+        let mut s: State = (None, None);
+        // Double click, let go, then 4.5 s later press 30 points off and drag: the app drags it.
+        double_click(&mut s, 1_000, at(500.0, 400.0));
+        assert_eq!(
+            drag(&mut s, 5_720, at(524.0, 418.0), at(800.0, 450.0)),
+            dragged_below
+        );
+        // That drag ends it: a hold and drag right after draws.
+        assert_eq!(
+            drag(&mut s, 7_000, at(800.0, 450.0), at(900.0, 450.0)),
+            drawn
+        );
+        // Too far from the double click draws.
+        double_click(&mut s, 10_000, at(500.0, 400.0));
+        assert_eq!(
+            drag(&mut s, 11_000, at(560.0, 400.0), at(700.0, 400.0)),
+            drawn
+        );
+        // So does too late.
+        double_click(&mut s, 20_000, at(500.0, 400.0));
+        let late = 20_221 + GRAB_AFTER_DOUBLE_MS;
+        assert_eq!(
+            drag(&mut s, late, at(500.0, 400.0), at(700.0, 400.0)),
+            drawn
+        );
+        // And a hold and drag soon after a single click on the same spot draws as ever.
+        step(&mut s, 30_000, EVENT_LEFT_MOUSE_DOWN, at(500.0, 400.0));
+        step(&mut s, 30_080, EVENT_LEFT_MOUSE_UP, at(500.0, 400.0));
+        assert_eq!(
+            drag(&mut s, 31_000, at(500.0, 400.0), at(700.0, 400.0)),
+            drawn
         );
     }
 
