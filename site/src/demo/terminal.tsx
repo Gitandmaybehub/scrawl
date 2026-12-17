@@ -473,7 +473,7 @@ const TerminalInner = memo(function TerminalInner({
         {submitted && leave >= 0 && (
           <div className="tui-leaving" style={{ opacity: leave }} aria-hidden>
             <Home>
-              <Prompt still mode={mode} pasteStage={4} submitted={false} done={false} focused={false} running={false} spinFrame={0} />
+              <Prompt still mode={mode} pasteStage={5} submitted={false} done={false} focused={false} running={false} spinFrame={0} />
             </Home>
           </div>
         )}
@@ -551,7 +551,9 @@ export function Terminal({ t, mode, script }: { t: number; mode: Mode; script: S
           ? 2
           : t < T.paste + 230
             ? 3
-            : 4
+            : t < T.paste + 300
+              ? 4
+              : 5
   const spinFrame = running ? Math.floor(t / 40) % 54 : 0
   const brailleFrame = step === 2 ? Math.floor(t / 80) % BRAILLE.length : 0
   // Submitting dissolves the home screen into the session over 220 ms rather than cutting.

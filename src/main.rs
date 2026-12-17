@@ -907,6 +907,7 @@ pub fn finalize_capture_bundle(
             note: note.clone(),
             windows: activity.windows.clone(),
             cursor: activity.cursor.clone(),
+            page_url: activity.page_url.clone(),
         },
     );
     let crop_settings = (target.mode == CaptureMode::Display)
@@ -1087,6 +1088,7 @@ pub fn rebuild_screen_bundle_with(
             activity: windows::ActivityLog {
                 windows: old.windows,
                 cursor: old.cursor,
+                page_url: old.page_url,
                 ..Default::default()
             },
             full_frames,
@@ -1316,6 +1318,7 @@ pub fn build_bundle_from_parts(
         cursor: extras.activity.cursor,
         autocrop,
         destination: None,
+        page_url: extras.activity.page_url,
     };
     let summary = summary_markdown(&bundle, bundle_dir);
 
@@ -1706,9 +1709,19 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_secs(duration.max(1)));
             drop(playback);
             let recording = session.stop();
-            let activity = window_log
+            let mut activity = window_log
                 .map(windows::WindowLogger::stop)
                 .unwrap_or_default();
+            if cfg!(target_os = "macos") {
+                let front = (target.mode != CaptureMode::Window)
+                    .then(capture::frontmost_app_info)
+                    .flatten()
+                    .and_then(|(_, _, id)| id);
+                activity.page_url =
+                    routing::capture_url(front.as_deref(), target.bundle_id.as_deref())
+                        .as_deref()
+                        .and_then(routing::page_address);
+            }
             let recorded_audio = audio.and_then(|a| a.stop().ok());
             let (_dir, _bundle, summary) = finalize_capture_bundle(
                 &bundle_dir,
@@ -1868,6 +1881,7 @@ fn main() -> Result<()> {
                         let mut iter_activity = windows::ActivityLog {
                             windows: old.windows.clone(),
                             cursor: old.cursor.clone(),
+                            page_url: old.page_url.clone(),
                             ..Default::default()
                         };
                         let iter_wav = wav_bytes.clone();
@@ -1970,6 +1984,7 @@ fn main() -> Result<()> {
                         note: old.note,
                         windows: old.windows,
                         cursor: old.cursor,
+                        page_url: old.page_url,
                     },
                 )?
             };

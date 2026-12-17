@@ -448,8 +448,9 @@ export const summaryText = (mode: Mode, short = false) => {
   const [first, second] = clauses(mode)
   const start = recStart(mode)
   return [
-    `[scrawl ${clock(T.finish - start)} · ${target} · ${dir}/scrawl-1791924018273-3a1f.scrawl]`,
-    `- #1 (${clock(T.pin1 - start)}) “${first}”`,
-    `- #2 (${clock(T.pin2 - start)}) “${second}”`,
+    `Scrawl ${clock(T.finish - start)} · ${target}`,
+    `Files: ${dir}/scrawl-1791924018273-3a1f.scrawl`,
+    `#1 ${clock(T.pin1 - start)} “${first}”`,
+    `#2 ${clock(T.pin2 - start)} “${second}”`,
   ]
 }

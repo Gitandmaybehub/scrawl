@@ -235,6 +235,63 @@ pub fn capture_url(
         .find_map(browser_tab_url)
 }
 
+/// A query longer than this (characters) is tracking or state, not the page.
+const PAGE_QUERY_CHARS: usize = 60;
+
+/// The longest address the summary shows.
+const PAGE_URL_CHARS: usize = 120;
+
+/// Query names that can hold a login or a secret (`?token=`, `?code=`, `?X-Amz-Signature=`).
+const PRIVATE_QUERY_NAMES: [&str; 9] = [
+    "token", "key", "code", "auth", "session", "sig", "secret", "pass", "otp",
+];
+
+/// A tab's address as a capture's summary shows it: web pages and local files only, without a
+/// username or password, the `#fragment`, or a query that is long or names something private,
+/// cut to `PAGE_URL_CHARS`.
+pub fn page_address(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (before_query, query) = match rest.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (rest, None),
+    };
+    let mut out = match scheme.as_str() {
+        "file" if before_query.starts_with('/') => format!("file://{before_query}"),
+        "http" | "https" => {
+            let (authority, path) = before_query
+                .find('/')
+                .map_or((before_query, ""), |i| before_query.split_at(i));
+            let host = authority.rsplit('@').next().unwrap_or_default();
+            if host.is_empty() {
+                return None;
+            }
+            format!("{scheme}://{host}{path}")
+        }
+        _ => return None,
+    };
+    if let Some(query) = query.filter(|q| {
+        !q.is_empty() && q.chars().count() <= PAGE_QUERY_CHARS && !private_query(q)
+    }) {
+        out.push('?');
+        out.push_str(query);
+    }
+    if out.chars().count() > PAGE_URL_CHARS {
+        let cut: String = out.chars().take(PAGE_URL_CHARS - 1).collect();
+        out = format!("{cut}…");
+    }
+    Some(out)
+}
+
+fn private_query(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or_default().to_ascii_lowercase();
+        PRIVATE_QUERY_NAMES.iter().any(|word| name.contains(word))
+    })
+}
+
 // MARK: Port → project
 
 /// PIDs in `lsof -F p` output (`p1234` lines), in order, without repeats.
@@ -598,6 +655,50 @@ mod tests {
 
     fn session(id: &str, dir: &str, updated: u64) -> OpenCodeSession {
         crate::handoff::fake_api::session(id, &id.to_uppercase(), dir, updated)
+    }
+
+    #[test]
+    fn page_addresses_are_web_pages_and_files() {
+        assert!(page_address("chrome://newtab").is_none());
+        assert!(page_address("about:blank").is_none());
+        assert!(page_address("https://").is_none());
+    }
+
+    #[test]
+    fn page_addresses_drop_logins_fragments_and_private_or_long_queries() {
+        assert_eq!(
+            page_address(" https://example.com/book/?step=2#top ").as_deref(),
+            Some("https://example.com/book/?step=2")
+        );
+        assert_eq!(
+            page_address("HTTPS://user:pw@App.example.com/x").as_deref(),
+            Some("https://App.example.com/x")
+        );
+        assert_eq!(
+            page_address("https://example.com/callback?code=abc&state=1").as_deref(),
+            Some("https://example.com/callback")
+        );
+        assert_eq!(
+            page_address("https://example.com/s?X-Amz-Signature=1").as_deref(),
+            Some("https://example.com/s")
+        );
+        let long = format!("https://example.com/p?utm={}", "x".repeat(80));
+        assert_eq!(
+            page_address(&long).as_deref(),
+            Some("https://example.com/p")
+        );
+        assert_eq!(
+            page_address("http://localhost:5173").as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            page_address("file:///tmp/Site/index.html?x=1").as_deref(),
+            Some("file:///tmp/Site/index.html?x=1")
+        );
+        let deep = format!("https://example.com/{}", "a/".repeat(80));
+        let shown = page_address(&deep).unwrap();
+        assert_eq!(shown.chars().count(), PAGE_URL_CHARS);
+        assert!(shown.ends_with('…'));
     }
 
     #[test]

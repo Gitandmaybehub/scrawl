@@ -11,7 +11,7 @@ use crate::sketch::{
     describe_event, direction, mark_on_keyframe, marks_on, quote_label, settled_events,
 };
 
-/// One keyframe's text: `head` follows `- #N (M:SS)` on the bullet line, `lines` go under it.
+/// One keyframe's text: `head` follows `#N M:SS` on the keyframe's line, `lines` go under it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameText {
     pub head: String,
@@ -41,6 +41,13 @@ const REPEAT_MS: u64 = 3_000;
 
 /// More on-screen windows than this changing at once (a Space switch) is one line.
 const WINDOW_BURST: usize = 4;
+
+/// A window narrower or shorter than this (points) is a bar, not a window: Chrome's link
+/// preview at the bottom of the page, a toast, a quick-reply strip.
+const MIN_WINDOW_SIDE: i32 = 100;
+
+/// A run of scrolls that moves this far or less (lines) is a nudge, not a scroll.
+const TINY_SCROLL: f32 = 2.0;
 
 #[derive(Clone, Debug)]
 enum Item<'a> {
@@ -112,9 +119,9 @@ pub fn keyframe_texts(bundle: &ScrawlBundle) -> Vec<FrameText> {
             };
             if let Some(changed) = changed_regions(bundle, i) {
                 text.head = if text.head.is_empty() {
-                    format!("[changed: {changed}]")
+                    format!("(changed: {changed})")
                 } else {
-                    format!("[changed: {changed}] {}", text.head)
+                    format!("(changed: {changed}) {}", text.head)
                 };
             }
             if text.head.is_empty() && text.lines.is_empty() {
@@ -359,6 +366,9 @@ fn events(bundle: &ScrawlBundle) -> Vec<(u64, String)> {
             }
             // Window titles stay in scrawl.json; the summary names apps only.
             InteractionEvent::AppChange { t, app, .. } => Some((*t, format!("switched to {app}"))),
+            InteractionEvent::Scroll { dx, dy, .. } if dx.abs().max(dy.abs()) <= TINY_SCROLL => {
+                None
+            }
             other => event_text(other).map(|text| (other.timestamp_ms(), text)),
         };
         out.extend(line);
@@ -618,12 +628,19 @@ fn one_line(raw: &str) -> String {
 }
 
 /// Ordinary app windows appearing and disappearing between window-log snapshots, by app name.
+/// Untitled windows and thin bars come and go as the pointer moves, so they are left out.
 fn window_changes(snapshots: &[WindowSnapshot]) -> Vec<(u64, String)> {
     let normal = |snapshot: &WindowSnapshot| -> Vec<(u32, String)> {
         snapshot
             .windows
             .iter()
-            .filter(|w| w.layer == 0 && w.regular && w.app != "Scrawl")
+            .filter(|w| {
+                w.layer == 0
+                    && w.regular
+                    && w.app != "Scrawl"
+                    && !w.title.trim().is_empty()
+                    && w.bounds[2].min(w.bounds[3]) >= MIN_WINDOW_SIDE
+            })
             .map(|w| (w.id, w.app.clone()))
             .collect()
     };
@@ -937,6 +954,7 @@ mod tests {
             cursor: Vec::new(),
             autocrop: None,
             destination: None,
+            page_url: None,
         }
     }
 
@@ -1130,6 +1148,14 @@ mod tests {
             drag(3_200, 0.56),
             drag(3_500, 0.8),
             drag(4_000, 0.9),
+            InteractionEvent::Scroll {
+                t: 4_200,
+                x: 0.5,
+                y: 0.5,
+                dx: 0.0,
+                dy: 2.0,
+                label: None,
+            },
         ];
         let window = |id, title: &str| WindowEntry {
             id,
@@ -1145,10 +1171,21 @@ mod tests {
             layer: 25,
             ..window(9, "Hex")
         };
+        // Chrome's link preview: an untitled bar along the bottom of the page.
+        let link_preview = WindowEntry {
+            app: "Google Chrome".into(),
+            bounds: [0, 900, 300, 22],
+            ..window(5, "")
+        };
+        let toast = WindowEntry {
+            app: "Messages".into(),
+            bounds: [0, 0, 400, 34],
+            ..window(6, "Quick Replies")
+        };
         b.windows = vec![
             WindowSnapshot {
                 t: 0,
-                windows: vec![window(1, "Secret plans"), overlay],
+                windows: vec![window(1, "Secret plans"), overlay, link_preview, toast],
             },
             WindowSnapshot {
                 t: 4_800,
@@ -1170,6 +1207,11 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("Secret") && !all.contains("Hex"), "{all}");
+        assert!(
+            !all.contains("Google Chrome") && !all.contains("Messages"),
+            "untitled windows and thin bars are left out: {all}"
+        );
+        assert!(!all.contains("scrolled"), "a nudge is not a scroll: {all}");
     }
 
     #[test]
@@ -1195,7 +1237,7 @@ mod tests {
             ..Default::default()
         });
         let texts = keyframe_texts(&b);
-        assert_eq!(texts[0].head, "[changed: the whole screen]");
+        assert_eq!(texts[0].head, "(changed: the whole screen)");
         assert_eq!(
             texts[1].head, "scene changed",
             "unnamed regions aren't listed"
@@ -1395,7 +1437,7 @@ mod tests {
         let on = crate::sketch::summary_markdown_with(&b, dir, true);
         assert!(!off.contains("⌘K"), "{off}");
         assert!(
-            on.contains("- #1 (0:01)\n  · 0:00 pressed ⌘K “Look here.”\n"),
+            on.contains("#1 0:01\n· 0:00 pressed ⌘K “Look here.”\n"),
             "{on}"
         );
     }

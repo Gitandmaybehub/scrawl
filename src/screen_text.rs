@@ -19,6 +19,13 @@ const EXPERIMENT: &str = "agentContext";
 /// Lines Vision is less sure of than this are dropped.
 const MIN_CONFIDENCE: f32 = 0.3;
 
+/// How far (in its own line heights) the nearest line can be from a circle or scribble that
+/// covers no text and still be named as what it was drawn beside (`near text “…”`).
+const NEAR_REACH: f32 = 1.5;
+
+/// A word this close (points) to the edge of the area read may be cut off there.
+const EDGE_PT: f32 = 4.0;
+
 /// One recognised word; `bounds` is `[x0, y0, x1, y1]`, normalized to the frame (top-left).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Word {
@@ -202,10 +209,10 @@ pub fn read(
     match crate::helper::read_text(movie, &regions) {
         Ok(read) => {
             for (job, region) in jobs.iter().zip(read) {
-                let Some(text) = pick(&space.lines(region.lines), &job.look) else {
+                let edge = space.rect(space.normalized(self::region(&job.look)));
+                let Some(label) = found_label(&space.lines(region.lines), &job.look, edge) else {
                     continue;
                 };
-                let label = label(&text);
                 match job.into {
                     Field::Stroke(i) => found.strokes.push((i, label)),
                     Field::Drag(i) => found.drags.push((i, label)),
@@ -330,7 +337,8 @@ fn closes(ink: &[[f32; 2]], [x0, y0, x1, y1]: [f32; 4]) -> bool {
 /// aren't cut off at the crop's edge.
 fn region(look: &Look) -> [f32; 4] {
     match look {
-        Look::Inside { bounds, .. } | Look::Under(bounds) => pad(*bounds, 48.0, 24.0),
+        // Wide enough to hold the line beside a mark drawn next to text (`near`).
+        Look::Inside { bounds, .. } | Look::Under(bounds) => pad(*bounds, 360.0, 48.0),
         Look::Above([x0, y0, x1, y1]) => [x0 - 24.0, y0 - 72.0, x1 + 24.0, y1 + 8.0],
         Look::At { point: [x, y], .. } => [x - 400.0, y - 40.0, x + 400.0, y + 40.0],
         Look::Across(path) => pad(crate::sketch::bounds(path), 200.0, 24.0),
@@ -485,6 +493,67 @@ fn pick(lines: &[Line], look: &Look) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ");
     crate::ax::clip(&text)
+}
+
+/// A target's label: the text it lands on (`text “…”`), else for a circle or scribble drawn
+/// beside text, the nearest line within `NEAR_REACH` (`near text “…”`), which says it may not
+/// be the exact words meant. `edge` is the area read, in points: a long line beside the mark
+/// runs past it, so a word cut off there is left out and `…` marks the cut.
+fn found_label(lines: &[Line], look: &Look, edge: [f32; 4]) -> Option<String> {
+    if let Some(text) = pick(lines, look) {
+        return Some(label(&text));
+    }
+    let (Look::Inside { bounds, .. } | Look::Under(bounds)) = look else {
+        return None;
+    };
+    near(&clean(lines), *bounds, edge).map(|text| format!("near {}", label(&text)))
+}
+
+fn near(lines: &[Line], bounds: [f32; 4], edge: [f32; 4]) -> Option<String> {
+    let line = lines
+        .iter()
+        .map(|l| {
+            (
+                gap(l.bounds, bounds),
+                distance(center(l.bounds), center(bounds)),
+                l,
+            )
+        })
+        .filter(|(gap, _, l)| *gap <= NEAR_REACH * height(l.bounds))
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))?
+        .2;
+    let mut words: &[Word] = &line.words;
+    let cut_left = words.first()?.bounds[0] <= edge[0] + EDGE_PT;
+    if cut_left {
+        words = &words[1..];
+    }
+    let cut_right = words.last()?.bounds[2] >= edge[2] - EDGE_PT;
+    if cut_right {
+        words = &words[..words.len() - 1];
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let text = words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = crate::ax::clip(&text)?;
+    if cut_right && !text.ends_with('…') {
+        text.push('…');
+    }
+    if cut_left {
+        text.insert(0, '…');
+    }
+    Some(text)
+}
+
+/// The distance between two boxes (0 when they touch or overlap).
+fn gap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dx = (b[0] - a[2]).max(a[0] - b[2]).max(0.0);
+    let dy = (b[1] - a[3]).max(a[1] - b[3]).max(0.0);
+    dx.hypot(dy)
 }
 
 fn words_where<'a>(lines: &'a [Line], keep: impl Fn(&Word) -> bool) -> Vec<Vec<&'a Word>> {
@@ -649,6 +718,47 @@ mod tests {
     fn an_open_mark_names_the_words_under_its_box() {
         let look = Look::Under([395.0, 95.0, 515.0, 118.0]);
         assert_eq!(pick(&page(), &look).as_deref(), Some("Draws a red"));
+        assert_eq!(
+            found_label(&page(), &look, OPEN).as_deref(),
+            Some("text “Draws a red”")
+        );
+    }
+
+    /// An area read that cuts nothing off.
+    const OPEN: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
+
+    #[test]
+    fn a_mark_beside_text_names_the_nearest_line_as_near() {
+        // A scribble in the gap just right of "Click normally".
+        let look = Look::Under([250.0, 198.0, 290.0, 214.0]);
+        assert_eq!(pick(&page(), &look), None);
+        assert_eq!(
+            found_label(&page(), &look, OPEN).as_deref(),
+            Some("near text “Click normally”")
+        );
+        // A headline that runs past the area read comes back cut mid-word: the cut word is
+        // left out and "…" says so.
+        let beside = Look::Under([40.0, 198.0, 90.0, 214.0]);
+        let cut = [line("MOBILE OR DROI", 100.0, 200.0)];
+        assert_eq!(
+            found_label(&cut, &beside, [0.0, 0.0, 242.0, 400.0]).as_deref(),
+            Some("near text “MOBILE OR…”")
+        );
+        // Cut at both ends with no whole word between: no guess.
+        assert_eq!(
+            found_label(&page(), &look, [105.0, 0.0, 242.0, 400.0]),
+            None
+        );
+        // A circle in empty space, more than 1.5 line heights from any text.
+        let ink = ring([150.0, 260.0, 210.0, 300.0]);
+        let look = Look::Inside {
+            bounds: crate::sketch::bounds(&ink),
+            ink,
+        };
+        assert_eq!(found_label(&page(), &look, OPEN), None);
+        // An underline with nothing above it is not given a guess.
+        let look = Look::Above([95.0, 300.0, 190.0, 303.0]);
+        assert_eq!(found_label(&page(), &look, OPEN), None);
     }
 
     #[test]
