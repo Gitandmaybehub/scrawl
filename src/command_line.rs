@@ -136,10 +136,10 @@ pub fn install(places: &Places) -> Result<PathBuf> {
         State::Installed { link, .. } => return Ok(link),
         State::Missing { link } | State::Stale { link } => link,
         State::Taken { link } => bail!("{} is another program", tilde(&link)),
-        State::Unavailable => bail!("the command-line tool works in the installed Scrawl.app"),
-        State::Nowhere => bail!("there's no folder Scrawl can write to"),
+        State::Unavailable => bail!("the command-line tool works in the installed Touch Up.app"),
+        State::Nowhere => bail!("there's no folder Touch Up can write to"),
     };
-    let target = target.context("no Scrawl binary")?;
+    let target = target.context("no Touch Up binary")?;
     let dir = link.parent().context("no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", tilde(dir)))?;
     // Made beside it and renamed over, so a stale link is replaced in one step.

@@ -638,6 +638,7 @@ fn window_changes(snapshots: &[WindowSnapshot]) -> Vec<(u64, String)> {
                 w.layer == 0
                     && w.regular
                     && w.app != "Scrawl"
+                    && w.app != "Touch Up"
                     && !w.title.trim().is_empty()
                     && w.bounds[2].min(w.bounds[3]) >= MIN_WINDOW_SIDE
             })
