@@ -151,7 +151,7 @@ fn open(request: Request, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Welcome to Scrawl".into()),
+                title: Some("Welcome to Touch Up".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.0), px(14.0))),
             }),
@@ -638,7 +638,7 @@ impl OnboardingWindow {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT))
                     .text_center()
-                    .child("How Scrawl works"),
+                    .child("How Touch Up works"),
             )
             .child(
                 div()
@@ -659,7 +659,7 @@ impl OnboardingWindow {
                     .child(row(
                         keycap(&shift, true, 26.0),
                         format!(
-                            "Talk as you go, and hold {shift} and drag to draw in red. Scrawl records your clicks too."
+                            "Talk as you go, and hold {shift} and drag to draw in red. Touch Up records your clicks too."
                         ),
                     ))
                     .child(divider())
@@ -825,7 +825,7 @@ impl OnboardingWindow {
         let note = if windows {
             ""
         } else {
-            "If macOS offers to Quit & Reopen Scrawl, choose Later; Scrawl reopens once when you're done."
+            "If macOS offers to Quit & Reopen Touch Up, choose Later; Touch Up reopens once when you're done."
         };
         let settings = if windows {
             "Windows Settings"
@@ -836,7 +836,7 @@ impl OnboardingWindow {
         let (title, body) = if state.fix && only(Permission::Camera) {
             (
                 "Camera, for your iPhone".to_owned(),
-                "macOS treats a cabled iPhone's screen as a camera, so Scrawl needs Camera access to show and record it. Pick iPhone again once it's on.".to_owned(),
+                "macOS treats a cabled iPhone's screen as a camera, so Touch Up needs Camera access to show and record it. Pick iPhone again once it's on.".to_owned(),
             )
         } else if state.fix && only(Permission::Accessibility) {
             (
@@ -853,7 +853,7 @@ impl OnboardingWindow {
             )
         } else if state.fix {
             (
-                "Scrawl can't record yet".to_owned(),
+                "Touch Up can't record yet".to_owned(),
                 format!("Turn these on, then press {} again. {note}", self.shortcut)
                     .trim_end()
                     .to_owned(),
@@ -862,7 +862,7 @@ impl OnboardingWindow {
             let count = rows.iter().filter(|r| r.required).count();
             (
                 format!(
-                    "Scrawl needs {} permission{}",
+                    "Touch Up needs {} permission{}",
                     number_word(count),
                     if count == 1 { "" } else { "s" }
                 ),
@@ -1066,7 +1066,7 @@ impl Render for OnboardingWindow {
                 .centered(
                     self.welcome_art(phase),
                     200.0,
-                    "Welcome to Scrawl",
+                    "Welcome to Touch Up",
                     "Record your screen and your voice, draw on what matters, and paste it all into your agent.".into(),
                 )
                 .into_any_element(),
@@ -1076,7 +1076,7 @@ impl Render for OnboardingWindow {
                 .centered(
                     self.try_art(phase),
                     164.0,
-                    "Make your first Scrawl",
+                    "Make your first Touch Up",
                     format!("Tap {s} now. Talk, point at something, then tap {s} again."),
                 )
                 .into_any_element(),
@@ -1086,7 +1086,7 @@ impl Render for OnboardingWindow {
                     164.0,
                     "It's on your clipboard",
                     format!(
-                        "Press {paste} in your agent. Scrawl stays in the {tray}; tap {s} whenever you want to show something."
+                        "Press {paste} in your agent. Touch Up stays in the {tray}; tap {s} whenever you want to show something."
                     ),
                 )
                 .into_any_element(),

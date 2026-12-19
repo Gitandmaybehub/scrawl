@@ -327,7 +327,7 @@ fn open(request: Request, cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Scrawl Settings".into()),
+                title: Some("Touch Up Settings".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(20.0), px(20.0))),
             }),
@@ -804,7 +804,7 @@ impl SettingsWindow {
                             .child(self.item(theme, Pane::Permissions, cx))
                             .child(self.item(theme, Pane::Agents, cx)),
                     )
-                    .child(section("Scrawl"))
+                    .child(section("Touch Up"))
                     .child(self.item(theme, Pane::About, cx)),
             )
     }
@@ -920,16 +920,16 @@ impl SettingsWindow {
             column = column.child(caption(
                 theme,
                 if WINDOWS {
-                    "Turn Scrawl on in Settings › Apps › Startup."
+                    "Turn Touch Up on in Settings › Apps › Startup."
                 } else {
-                    "Allow Scrawl in System Settings › General › Login Items."
+                    "Allow Touch Up in System Settings › General › Login Items."
                 },
                 false,
             ));
         } else if !state.login.available {
             column = column.child(caption(
                 theme,
-                "Launch at login works in the installed Scrawl.app.",
+                "Launch at login works in the installed Touch Up.app.",
                 false,
             ));
         }
@@ -1130,7 +1130,7 @@ impl SettingsWindow {
                 "Parakeet runs on this PC and times each word. Hex uses a model you have in Hex, and its word times are estimates."
             }
             (true, false) => {
-                "Parakeet runs on this PC and times each word. Scrawl downloads its 730 MB model once, unless Hex already has it. Hex shows up here while Hex is running."
+                "Parakeet runs on this PC and times each word. Touch Up downloads its 730 MB model once, unless Hex already has it. Hex shows up here while Hex is running."
             }
             (false, true) => {
                 "Apple Speech times each word. Hex uses a model you have in Hex, and its word times are estimates."
@@ -1150,7 +1150,7 @@ impl SettingsWindow {
             )),
             "failed" => Some((
                 format!(
-                    "The speech model couldn't be downloaded{}. Scrawl tries again in a few minutes.",
+                    "The speech model couldn't be downloaded{}. Touch Up tries again in a few minutes.",
                     t.speech
                         .error
                         .as_deref()
@@ -1280,9 +1280,9 @@ impl SettingsWindow {
             column = column.child(group(theme, required_rows)).child(caption(
                 theme,
                 if WINDOWS {
-                    "Scrawl needs the microphone to hear you. Recording the screen, clicks and shortcuts need no permission on Windows."
+                    "Touch Up needs the microphone to hear you. Recording the screen, clicks and shortcuts need no permission on Windows."
                 } else {
-                    "Scrawl needs these three to record."
+                    "Touch Up needs these three to record."
                 },
                 false,
             ));
@@ -1360,7 +1360,7 @@ impl SettingsWindow {
         let granted = row.status == Status::Granted;
         let id = SharedString::from(format!("settings-grant-{permission:?}"));
         let trailing: AnyElement = if granted && row.relaunch {
-            button(theme, id, "Reopen Scrawl", true)
+            button(theme, id, "Reopen Touch Up", true)
                 .on_click(cx.listener(|view, _, _, _| view.act(Action::Reopen)))
                 .into_any_element()
         } else if granted {
@@ -1512,7 +1512,7 @@ impl SettingsWindow {
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text())
-                                    .child("Scrawl"),
+                                    .child("Touch Up"),
                             )
                             .child(
                                 div()
@@ -1535,7 +1535,7 @@ impl SettingsWindow {
         if !state.updates {
             column = column.child(caption(
                 theme,
-                "Updates work in the installed Scrawl.app.",
+                "Updates work in the installed Touch Up.app.",
                 false,
             ));
         }

@@ -322,7 +322,7 @@ impl Client {
         )?;
         ensure!(
             response.status != 401,
-            "Hex rejected Scrawl's credentials (restart Hex?)"
+            "Hex rejected Touch Up's credentials (restart Hex?)"
         );
         ensure!(
             response.status == 200,
