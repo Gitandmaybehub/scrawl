@@ -726,11 +726,6 @@ pub struct SharedCaptureTelemetry {
     /// none: its release isn't a click either (`mouse_event`).
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pen_monitor_button: AtomicI32,
-    /// When and where (global points) the pen's latest press went down, if it was a grab (the
-    /// second press of a double click, which the app below gets), so the mouse monitor records
-    /// its click or drag when it is let go. None for the pen's other presses.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
-    pen_grab: Mutex<Option<(u64, f64, f64)>>,
     /// The key event tap thread's run loop (retained), so `check_key_tap` can stop it.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     tap_run_loop: AtomicU64,
@@ -794,7 +789,6 @@ impl SharedCaptureTelemetry {
             tap_port: AtomicU64::new(0),
             pen_tap_port: AtomicU64::new(0),
             pen_monitor_button: AtomicI32::new(-1),
-            pen_grab: Mutex::new(None),
             tap_run_loop: AtomicU64::new(0),
             tap_starting: AtomicBool::new(false),
             tap_tried_ms: AtomicU64::new(0),
@@ -945,10 +939,6 @@ impl SharedCaptureTelemetry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .shift_press
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .pen_grab
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.excluded_window_ids
