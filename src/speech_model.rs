@@ -292,8 +292,8 @@ pub fn missing(why: &str, locale: &str, error: Option<&str>) -> MissingTranscrip
             retry: true,
         },
         "permission" => MissingTranscript {
-            reason: "Speech Recognition is off for Scrawl. The audio is saved, and Scrawl adds \
-                     the transcript to this bundle once it's on (Scrawl Settings › Permissions)."
+            reason: "Speech Recognition is off for Touch Up. The audio is saved, and Touch Up adds \
+                     the transcript to this bundle once it's on (Touch Up Settings › Permissions)."
                 .to_owned(),
             retry: true,
         },
@@ -539,7 +539,7 @@ mod tests {
             off.retry
                 && off
                     .reason
-                    .starts_with("Speech Recognition is off for Scrawl.")
+                    .starts_with("Speech Recognition is off for Touch Up.")
         );
     }
 }
