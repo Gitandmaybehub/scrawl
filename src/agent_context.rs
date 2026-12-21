@@ -601,7 +601,7 @@ fn mark_text(mark: &Mark) -> String {
 }
 
 /// A keyframe's own description without its `(x 0.50, y 0.70)` positions.
-fn without_positions(text: &str) -> String {
+pub(crate) fn without_positions(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find(" (x ") {

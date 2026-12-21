@@ -418,6 +418,11 @@ objc2::define_class!(
             let _ = self.ivars().sender.try_send(MenuAction::OpenLatest);
         }
 
+        #[unsafe(method(pasteVideo:))]
+        fn paste_video(&self, _sender: &AnyObject) {
+            let _ = self.ivars().sender.try_send(MenuAction::PasteVideo);
+        }
+
         #[unsafe(method(exportVideo:))]
         fn export_video(&self, _sender: &AnyObject) {
             let _ = self.ivars().sender.try_send(MenuAction::ExportVideo);
@@ -624,6 +629,7 @@ pub(super) fn install_status_bar() -> Option<flume::Receiver<MenuAction>> {
     add("Choose What to Record…", sel!(chooseTarget:));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add("Open Latest Capture", sel!(openLatest:));
+    add("Paste Latest as Video", sel!(pasteVideo:));
     add("Export Last Capture as Video…", sel!(exportVideo:));
     if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
         item.setTag(EXPORT_VIDEO_MENU_TAG);

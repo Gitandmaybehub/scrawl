@@ -4,7 +4,7 @@ Show an agent a problem instead of describing it.
 
 **Drawings and speech in this fork.** Circle one thing, talk about it, then draw on another part of the same screen. Scrawl saves separate numbered pictures and puts the words you said with each one. Quick, nearby strokes such as an arrow and its head can stay together. Choose **Open Latest Capture** and then **Keyframes** to read the words under each picture, or paste as usual. Existing captures stay as recorded. Use `scrawl reprocess` with a new output folder to rebuild one while its video and audio are available.
 
-> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). The text it pastes for an agent is shorter and plainer, names the web page a browser capture ended on, names the nearest text when a drawing sits beside it, and reports scrolls the right way round (see [`docs/keyframes-and-text.md`](docs/keyframes-and-text.md)). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
+> **About this fork.** This is a fork of [kitlangton/scrawl](https://github.com/kitlangton/scrawl). It adds a mouse pen on macOS: while recording, a held right mouse button draws (see [Capture Controls](#capture-controls)). It also works over Chrome Remote Desktop, and a stroke that arrives as a few far-apart points (as a remote desktop sends them) is drawn as the smooth curve through them. The sign-in token file is written private from the start, and transcripts write `GNG` where speech models hear `G&G` (PR #3). Agent handoff is token-efficient by default: `pasteMode` supports `compact` (contact sheet plus clean frame-aligned speech with no OCR/Accessibility spam), `auto` (burned-in `agent.mp4` video with red drawings and synced voice for short clips in video-capable apps like Antigravity, compact elsewhere), `video` (always `agent.mp4`), and `detailed` (full click, drag, Accessibility, and OCR timeline). Browser tab URLs are read directly from the captured window's PID so background headless browsers never hijack line 1 (see [`docs/keyframes-and-text.md`](docs/keyframes-and-text.md)). The download, Homebrew cask and releases below are upstream's and don't include these changes; build from source to get them (see [Testing](#testing)).
 
 Press a shortcut (`⌥⇧S`) and Scrawl starts recording the screen. Talk, click around, draw on it, and press `⌥⇧S` again to finish. Scrawl records the screen, your voice, and your marks, then packs them into a compact bundle: a contact sheet of annotated keyframes (`contact-sheet.png`), individual full-resolution keyframes (`frames/frame-XX.png`), a time-aligned transcript and interaction timeline (`summary.md`), and a structured manifest (`scrawl.json`).
 
@@ -60,7 +60,12 @@ cargo run -- preview /tmp/demo.scrawl
 
 # Print the agent summary or JSON manifest for a bundle
 cargo run -- inspect /tmp/demo.scrawl
+cargo run -- inspect /tmp/demo.scrawl --mode compact
+cargo run -- inspect /tmp/demo.scrawl --mode detailed
 cargo run -- inspect /tmp/demo.scrawl --json
+
+# Build or reuse compact burned-in agent.mp4 (red ink, clicks, voice) and print the video prompt
+cargo run -- video /tmp/demo.scrawl --clipboard
 
 # Extract frames in a time window for an agent to look closer
 cargo run -- frames /tmp/demo.scrawl --from 0:02 --to 0:07

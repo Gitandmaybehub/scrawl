@@ -777,6 +777,21 @@
       "config": [{ "key": "videoExport", "value": "true", "does": "Show Export Last Capture as Video… (Settings › Recording › Experimental)" }],
       "docs": ["README.md#export-as-video"]
     },
+    {
+      "id": "paste-mode",
+      "group": "agent",
+      "name": "Token-efficient paste modes and agent video",
+      "says": "Paste compact contact sheet + speech by default, auto-switch to burned-in agent.mp4 in video-capable apps like Antigravity, always paste native video, or opt into detailed OCR + click timelines.",
+      "status": "main",
+      "platforms": ["mac", "windows"],
+      "added": "2026-12-21",
+      "config": [
+        { "key": "pasteMode", "value": "\"compact\" | \"auto\" | \"video\" | \"detailed\"", "does": "Choose how captures paste to agents (Settings › Agents › Paste mode)" },
+        { "key": "videoFps", "value": "2", "does": "Frame rate for burned-in agent.mp4 videos (1 to 30)" },
+        { "key": "videoMaxSeconds", "value": "30", "does": "Max clip length in seconds for auto mode to paste agent.mp4" }
+      ],
+      "docs": ["docs/keyframes-and-text.md", "docs/export-and-retention.md"]
+    },
 
     {
       "id": "mac-download",

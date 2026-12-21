@@ -235,6 +235,29 @@ pub fn capture_url(
         .find_map(browser_tab_url)
 }
 
+/// Reads the active tab's URL directly from `front_pid`'s Accessibility window first (instant and
+/// exact even when a second headless Chrome instance shares `com.google.Chrome`), falling back to
+/// AppleScript when Accessibility has no document URL.
+pub fn capture_url_for_pid(
+    front_pid: Option<i32>,
+    front_bundle_id: Option<&str>,
+    target_bundle_id: Option<&str>,
+) -> Option<String> {
+    let is_browser = [front_bundle_id, target_bundle_id]
+        .into_iter()
+        .flatten()
+        .any(|id| browser_kind(id).is_some());
+    if !is_browser {
+        return None;
+    }
+    if let Some(pid) = front_pid
+        && let Some(url) = crate::ax::window_document_url(pid)
+    {
+        return Some(url);
+    }
+    capture_url(front_bundle_id, target_bundle_id)
+}
+
 /// A query longer than this (characters) is tracking or state, not the page.
 const PAGE_QUERY_CHARS: usize = 60;
 
