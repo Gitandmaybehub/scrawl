@@ -248,6 +248,13 @@ pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<()> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn copy_bundle_to_clipboard(bundle_dir: &Path) -> Result<()> {
     let (directory, bundle) = load_bundle(bundle_dir)?;
+    if paste_mode() == PasteMode::Video {
+        let video = directory.join(AGENT_VIDEO);
+        if video.is_file() {
+            let prompt = crate::sketch::video_prompt_markdown(&bundle, &directory, &video);
+            return copy_string_to_clipboard(&prompt);
+        }
+    }
     let summary = crate::sketch::summary_markdown(&bundle, &directory);
     #[cfg(target_os = "windows")]
     if experiment("clipboardImage")
@@ -259,10 +266,10 @@ pub fn copy_bundle_to_clipboard(bundle_dir: &Path) -> Result<()> {
     copy_string_to_clipboard(&summary)
 }
 
-/// Pastes both the contact-sheet image and the transcript/keyframe text into the active app
-/// as a two-step sequence (`⌘V` image, then `⌘V` text; Ctrl+V on Windows). If `click_target` is
-/// provided (from dragging the Paste chip onto a window/input), clicks at that screen coordinate
-/// first to focus it.
+/// Pastes either the native burned-in video prompt (`agent.mp4`, when `pasteMode` is `"video"` or
+/// `"auto"` into Antigravity for short clips) or the contact sheet + compact text (`⌘V` image,
+/// then `⌘V` text; Ctrl+V on Windows). If `click_target` is provided (from dragging the Paste
+/// chip onto a window/input), clicks at that screen coordinate first to focus it.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn paste_bundle_at_target(bundle_dir: &Path, click_target: Option<[f32; 2]>) -> Result<()> {
     if let Some([x, y]) = click_target {
@@ -277,9 +284,53 @@ pub fn paste_bundle_at_target(bundle_dir: &Path, click_target: Option<[f32; 2]>)
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn paste_bundle_image_and_text(bundle_dir: &Path) -> Result<()> {
     let (directory, bundle) = load_bundle(bundle_dir)?;
+    let use_video = match paste_mode() {
+        PasteMode::Video => bundle_has_video(&directory, &bundle),
+        PasteMode::Auto => {
+            bundle_has_video(&directory, &bundle)
+                && crate::capture::is_frontmost_video_agent()
+                && bundle.duration_ms <= video_max_seconds().saturating_mul(1_000)
+        }
+        PasteMode::Compact | PasteMode::Detailed => false,
+    };
+    if use_video {
+        match paste_bundle_as_video_loaded(&directory, &bundle) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                crate::capture::scrawl_log(format!(
+                    "paste_bundle_as_video failed ({err:#}); falling back to contact sheet"
+                ));
+            }
+        }
+    }
+    paste_bundle_sheet_and_text(&directory, &bundle)
+}
+
+/// Builds/reuses `<bundle>/agent.mp4` (red drawings + clicks + synced voice) and pastes a short
+/// video prompt into the active app, regardless of the default `pasteMode`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn paste_bundle_as_video(bundle_dir: &Path) -> Result<()> {
+    crate::capture::ensure_external_app_active();
+    let (directory, bundle) = load_bundle(bundle_dir)?;
+    paste_bundle_as_video_loaded(&directory, &bundle)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn paste_bundle_as_video_loaded(directory: &Path, bundle: &ScrawlBundle) -> Result<()> {
+    let video = ensure_agent_video(directory, None, None, false)?;
+    let prompt = crate::sketch::video_prompt_markdown(bundle, directory, &video);
+    crate::capture::wait_for_modifiers_released(350);
+    copy_string_to_clipboard(&prompt)?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    crate::capture::post_synthetic_cmd_v();
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn paste_bundle_sheet_and_text(directory: &Path, bundle: &ScrawlBundle) -> Result<()> {
     let sheet_path = directory.join(&bundle.contact_sheet);
     let image = fs::read(&sheet_path).context("Could not read contact sheet")?;
-    let summary = crate::sketch::summary_markdown(&bundle, &directory);
+    let summary = crate::sketch::summary_markdown(bundle, directory);
 
     crate::capture::wait_for_modifiers_released(350);
 
@@ -299,6 +350,61 @@ pub fn paste_bundle_image_and_text(bundle_dir: &Path) -> Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(20));
     crate::capture::post_synthetic_cmd_v();
     Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn paste_bundle_as_video(_bundle_dir: &Path) -> Result<()> {
+    bail!("Video paste handoff requires macOS or Windows")
+}
+
+/// Filename of the compact burned-in agent video cached inside a `.scrawl` bundle.
+pub const AGENT_VIDEO: &str = "agent.mp4";
+/// Default frame rate for `agent.mp4` (keeps file size tiny while showing every drawing/click).
+pub const DEFAULT_VIDEO_FPS: u32 = 2;
+/// Default long edge in pixels for `agent.mp4` (sharp readable UI text without 4K bloat).
+pub const DEFAULT_VIDEO_SIZE: u32 = 1280;
+/// In `auto` paste mode, clips up to this length use `agent.mp4` in video-capable apps.
+pub const DEFAULT_VIDEO_MAX_SECONDS: u64 = 30;
+
+fn bundle_has_video(directory: &Path, bundle: &ScrawlBundle) -> bool {
+    let video = match &bundle.video {
+        Some(name) => directory.join(name),
+        None => directory.join("recording.mp4"),
+    };
+    video.is_file()
+}
+
+/// Exports or reuses `<bundle>/agent.mp4`: auto-cropped H.264 with burned-in red ink, clicks, and
+/// synced voice audio. Serialized so a background pre-render and an immediate paste never race.
+pub fn ensure_agent_video(
+    bundle_dir: &Path,
+    fps: Option<u32>,
+    size: Option<u32>,
+    force: bool,
+) -> Result<PathBuf> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (directory, bundle) = load_bundle(bundle_dir)?;
+    let out = directory.join(AGENT_VIDEO);
+    let custom = fps.is_some() || size.is_some();
+    if !force && !custom && fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(out);
+    }
+    let options = crate::export::Options {
+        out: Some(out.clone()),
+        crop: crate::export::crop::CropArg::Auto,
+        size: size.unwrap_or(DEFAULT_VIDEO_SIZE),
+        zoom: false,
+        ink: true,
+        clicks: true,
+        hevc: false,
+        fps: Some(fps.unwrap_or_else(video_fps)),
+        background: false,
+    };
+    crate::export::export(&directory, &bundle, &options, &mut |_| {})?;
+    Ok(out)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -448,6 +554,16 @@ pub struct Config {
     /// Feature flag: shows **Export Last Capture as Video…** in the menu (default off).
     #[serde(default)]
     pub video_export: Option<bool>,
+    /// How captures paste to AI agents: `"compact"` (default), `"auto"`, `"video"`, or
+    /// `"detailed"`.
+    #[serde(default)]
+    pub paste_mode: Option<String>,
+    /// Frame rate for burned-in agent videos (`agent.mp4`, default `2`, range 1..=30).
+    #[serde(default)]
+    pub video_fps: Option<u32>,
+    /// Max clip length in seconds for `"auto"` paste mode to send `agent.mp4` (default `30`).
+    #[serde(default)]
+    pub video_max_seconds: Option<u64>,
     /// `"apple"` (default), `"hex"` or `"command"`: which engine transcribes recordings
     /// (`transcribe`). The command's own keys are read by `transcribe_command`, not here, so a
     /// malformed one can't reset this struct.
@@ -582,14 +698,19 @@ pub fn enable_experiment(name: &str) {
         .push(name.to_owned());
 }
 
-/// Whether an experiment is on: `"experiments": {"<name>": true}` in `config.json`, or
-/// `enable_experiment` in this process. Off by default; tests see only `enable_experiment`.
-pub fn experiment(name: &str) -> bool {
-    let overridden = EXPERIMENT_OVERRIDES
+/// Whether an experiment was turned on in this process via `enable_experiment`.
+pub fn experiment_overridden(name: &str) -> bool {
+    EXPERIMENT_OVERRIDES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|n| n == name);
+        .any(|n| n == name)
+}
+
+/// Whether an experiment is on: `"experiments": {"<name>": true}` in `config.json`, or
+/// `enable_experiment` in this process. Off by default; tests see only `enable_experiment`.
+pub fn experiment(name: &str) -> bool {
+    let overridden = experiment_overridden(name);
     if overridden || cfg!(test) {
         return overridden;
     }
@@ -787,6 +908,77 @@ pub fn video_export() -> bool {
     config().video_export.unwrap_or(false)
 }
 
+/// How Touch Up formats and pastes captures for AI agents (`pasteMode` in `config.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PasteMode {
+    /// Attached contact sheet + lean frame-aligned speech (lowest tokens across all models).
+    #[default]
+    Compact,
+    /// Native burned-in `agent.mp4` in video-capable apps (Antigravity) for short clips, compact
+    /// elsewhere.
+    Auto,
+    /// Always paste burned-in `agent.mp4` (red drawings + clicks + voice audio).
+    Video,
+    /// Full `agentContext` timeline with clicks, drags, Accessibility labels, and OCR text.
+    Detailed,
+}
+
+impl PasteMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" | "minimal" | "lean" => Some(Self::Compact),
+            "auto" | "smart" => Some(Self::Auto),
+            "video" | "native" => Some(Self::Video),
+            "detailed" | "full" | "context" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Auto => "auto",
+            Self::Video => "video",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
+pub fn paste_mode_from(config: &Config) -> PasteMode {
+    config
+        .paste_mode
+        .as_deref()
+        .and_then(PasteMode::parse)
+        .unwrap_or(PasteMode::Compact)
+}
+
+pub fn paste_mode() -> PasteMode {
+    if cfg!(test) {
+        return PasteMode::Compact;
+    }
+    paste_mode_from(&config())
+}
+
+pub fn video_fps() -> u32 {
+    if cfg!(test) {
+        return DEFAULT_VIDEO_FPS;
+    }
+    config()
+        .video_fps
+        .map(|fps| fps.clamp(1, 30))
+        .unwrap_or(DEFAULT_VIDEO_FPS)
+}
+
+pub fn video_max_seconds() -> u64 {
+    if cfg!(test) {
+        return DEFAULT_VIDEO_MAX_SECONDS;
+    }
+    config()
+        .video_max_seconds
+        .map(|s| s.clamp(5, 600))
+        .unwrap_or(DEFAULT_VIDEO_MAX_SECONDS)
+}
+
 /// The configured transcriber name (`transcriber`) as written, unvalidated.
 pub fn transcriber() -> Option<String> {
     config().transcriber
@@ -948,9 +1140,10 @@ fn ssh(host: &str) -> Command {
 }
 
 /// Bundle files too big to hold up queueing the session; they follow in the background.
-pub const HEAVY_MEDIA: [&str; 5] = [
+pub const HEAVY_MEDIA: [&str; 6] = [
     "recording.mp4",
     "recording.mov",
+    "agent.mp4",
     "audio.wav",
     "frames-full",
     "contact-sheet-full.png",
@@ -972,6 +1165,7 @@ pub fn sync_bundle_to(host: &str, bundle_dir: &Path) -> Result<()> {
         .args([
             "--exclude=*/recording.mp4",
             "--exclude=*/recording.mov",
+            "--exclude=*/agent.mp4",
             "--exclude=*/audio.wav",
             "--exclude=*/frames-full",
             "--exclude=*/contact-sheet-full.png",
@@ -1871,6 +2065,38 @@ mod tests {
         );
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(recorded_destination(&dir), None);
+    }
+
+    #[test]
+    fn paste_mode_parses_and_defaults_to_compact() {
+        assert_eq!(paste_mode_from(&Config::default()), PasteMode::Compact);
+        assert_eq!(PasteMode::parse("compact"), Some(PasteMode::Compact));
+        assert_eq!(PasteMode::parse("auto"), Some(PasteMode::Auto));
+        assert_eq!(PasteMode::parse("video"), Some(PasteMode::Video));
+        assert_eq!(PasteMode::parse("detailed"), Some(PasteMode::Detailed));
+        assert_eq!(PasteMode::parse("bogus"), None);
+
+        let dir = std::env::temp_dir().join(format!("scrawl-mode-{}", crate::make_bundle_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            br#"{"pasteMode":"auto","videoFps":4,"videoMaxSeconds":45}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&path);
+        assert_eq!(paste_mode_from(&cfg), PasteMode::Auto);
+        assert_eq!(cfg.video_fps, Some(4));
+        assert_eq!(cfg.video_max_seconds, Some(45));
+        assert!(crate::capture::is_video_agent_app(
+            "Antigravity",
+            Some("com.google.antigravity")
+        ));
+        assert!(!crate::capture::is_video_agent_app(
+            "ChatGPT",
+            Some("com.openai.chat")
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

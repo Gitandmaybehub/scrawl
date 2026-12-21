@@ -158,6 +158,7 @@ struct SettingsState: Decodable, Equatable {
   var microphone = SettingsMicrophone()
   var transcriber = SettingsTranscriber()
   var videoExport = false
+  var pasteMode = "compact"
   var lowerPlayback = false
   var playbackLevel = 20
   var retention = SettingsRetention()
@@ -1081,7 +1082,29 @@ struct SettingsView: View {
   private var agents: some View {
     let theme = SettingsTheme(scheme)
     let cli = state.commandLine
+    let pasteModes: [(id: String, title: String, enabled: Bool)] = [
+      ("compact", "Compact (Lowest Tokens)", true),
+      ("auto", "Auto (Video in Antigravity)", true),
+      ("video", "Video (Native Video + Audio)", true),
+      ("detailed", "Detailed (Clicks + OCR)", true),
+    ]
+    let pasteModeTitle = pasteModes.first { $0.id == state.pasteMode }?.title ?? "Compact (Lowest Tokens)"
     return VStack(spacing: 0) {
+      SettingsGroup {
+        SettingsRow(title: "Paste mode") {
+          SettingsPopup(value: pasteModeTitle, options: pasteModes, selected: state.pasteMode) {
+            model.set("pasteMode", $0)
+          }
+        }
+      }
+      SettingsCaption(text: state.pasteMode == "video"
+        ? "Pastes a compact burned-in MP4 with your drawings and voice so Gemini watches and listens directly."
+        : state.pasteMode == "auto"
+        ? "Pastes a burned-in MP4 for short clips in Antigravity, and the lean contact sheet everywhere else."
+        : state.pasteMode == "detailed"
+        ? "Includes click, drag, Accessibility, and screen-text OCR lines alongside the contact sheet."
+        : "Pastes the contact sheet with clean frame-aligned speech and no OCR or Accessibility clutter.")
+      Color.clear.frame(height: 16)
       SettingsGroup {
         HStack(spacing: 12) {
           VStack(alignment: .leading, spacing: 1) {

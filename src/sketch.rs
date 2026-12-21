@@ -769,32 +769,25 @@ fn context_value(raw: &str) -> String {
     }
 }
 
-/// Agents given only the text fix what was said and skip the pictures, missing what only shows there.
-pub const LOOK_AT_IMAGES: &str = "Look at contact-sheet.png and frames/ before changing anything, since the marks only make sense on the pictures.";
+/// Agents given only the text fix what was said and skip the pictures, missing what only shows
+/// there; at the same time, telling them to open all of `frames/` wastes thousands of image tokens
+/// when `contact-sheet.png` is already clear.
+pub const LOOK_AT_IMAGES: &str = "Use contact-sheet.png first (already attached if pasted); only open a specific frames/frame-NN.png or run scrawl zoom when a detail is unreadable or moving.";
 
 /// `LOOK_AT_IMAGES`, saying where the whole screen is when the frames are cropped.
 fn look_at_images(crop: Option<&crate::model::AutocropInfo>) -> String {
     match crop {
         Some(crop) => LOOK_AT_IMAGES.replacen(
-            "frames/",
-            &format!("frames/ (cropped, whole screen in {}/)", crop.full_frames),
+            "frames/frame-NN.png",
+            &format!("frames/frame-NN.png (uncropped in {}/)", crop.full_frames),
             1,
         ),
         None => LOOK_AT_IMAGES.to_owned(),
     }
 }
 
-pub fn summary_markdown(bundle: &ScrawlBundle, bundle_dir: &std::path::Path) -> String {
-    let agent_context = crate::handoff::experiment(crate::handoff::AGENT_CONTEXT);
-    summary_markdown_with(bundle, bundle_dir, agent_context)
-}
-
-/// `agent_context` is the `agentContext` experiment (`agent_context::keyframe_texts`).
-pub fn summary_markdown_with(
-    bundle: &ScrawlBundle,
-    bundle_dir: &std::path::Path,
-    agent_context: bool,
-) -> String {
+/// Formats the header target label (`Google Chrome “Title”` or `iPhone · App 1.4 (42)`).
+fn target_header(bundle: &ScrawlBundle) -> String {
     let mut target = bundle
         .target
         .app
@@ -825,6 +818,62 @@ pub fn summary_markdown_with(
             }
         }
     }
+    target
+}
+
+/// Short prompt for native video + audio agents (such as Gemini in Antigravity), pointing straight
+/// at the burned-in `agent.mp4` so the model watches the screen + red drawings and listens directly.
+pub fn video_prompt_markdown(
+    bundle: &ScrawlBundle,
+    bundle_dir: &std::path::Path,
+    video_path: &std::path::Path,
+) -> String {
+    let target = target_header(bundle);
+    let mut out = format!("Scrawl {} · {target}", format_clock(bundle.duration_ms));
+    if let Some(url) = &bundle.page_url {
+        out.push_str(&format!(" · {url}"));
+    }
+    out.push_str(&format!(
+        "\nVideo (screen, red drawings, and voice audio): {}\n",
+        video_path.display()
+    ));
+    out.push_str(&format!(
+        "Watch and listen to {} directly before acting; only inspect frames/ if a tiny detail needs zooming. Files: {}\n",
+        video_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(crate::handoff::AGENT_VIDEO),
+        bundle_dir.display()
+    ));
+    if let Some(dest) = &bundle.destination {
+        let title = if dest.title.is_empty() {
+            &dest.session
+        } else {
+            &dest.title
+        };
+        out.push_str(&format!("For session: {title} ({})\n", dest.session));
+    }
+    if let Some(note) = &bundle.note
+        && !note.trim().is_empty()
+    {
+        out.push_str(&format!("Note: {}\n", note.trim()));
+    }
+    out
+}
+
+pub fn summary_markdown(bundle: &ScrawlBundle, bundle_dir: &std::path::Path) -> String {
+    let agent_context = crate::handoff::paste_mode() == crate::handoff::PasteMode::Detailed
+        || crate::handoff::experiment_overridden(crate::handoff::AGENT_CONTEXT);
+    summary_markdown_with(bundle, bundle_dir, agent_context)
+}
+
+/// `agent_context` is the detailed timeline mode (`agent_context::keyframe_texts`).
+pub fn summary_markdown_with(
+    bundle: &ScrawlBundle,
+    bundle_dir: &std::path::Path,
+    agent_context: bool,
+) -> String {
+    let target = target_header(bundle);
     // Plain lines: a chat box that turns pasted text into Markdown escapes a line starting with
     // `[`, `-`, `#` or spaces, and every escape costs the agent tokens.
     let mut out = format!("Scrawl {} · {target}", format_clock(bundle.duration_ms));
@@ -964,8 +1013,11 @@ pub fn summary_markdown_with(
                     let quotes = crate::keyframes::mark_quotes(&shown, words);
                     out.push_str(&format!("#{} {clock}{screen_marker}\n", frame.index));
                     for (n, (mark, quote)) in shown.iter().zip(quotes).enumerate() {
-                        let label = crate::agent_context::mark_label(mark, Some(n + 1));
-                        out.push_str(&label);
+                        out.push_str(&format!(
+                            "✎{} {}",
+                            crate::agent_context::circled(n + 1),
+                            format_clock(mark.t0)
+                        ));
                         if let Some(quote) = quote {
                             out.push_str(&format!(" “{quote}”"));
                         }
@@ -997,7 +1049,8 @@ pub fn summary_markdown_with(
                 }
                 (None, _) => out.push_str(&format!(
                     "#{} {clock}{screen_marker}{flag_marker} {}\n",
-                    frame.index, frame.event
+                    frame.index,
+                    crate::agent_context::without_positions(&frame.event)
                 )),
             }
             let next = bundle.keyframes.get(i + 1).map_or(u64::MAX, |k| k.t);
@@ -2327,8 +2380,8 @@ mod tests {
             summary.starts_with(
                 "Scrawl 0:14 · App “Window” · https://example.com/book\n\
                  Files: /recordings/test\n\
-                 Look at contact-sheet.png and frames/ (cropped, whole screen in frames-full/) \
-                 before changing anything"
+                 Use contact-sheet.png first (already attached if pasted); only open a specific \
+                 frames/frame-NN.png (uncropped in frames-full/) or run scrawl zoom"
             ),
             "{summary}"
         );
@@ -2534,7 +2587,7 @@ mod tests {
                  {LOOK_AT_IMAGES}\n\
                  Screen: Sessions · server: studio · session: {session}\n\
                  #1 0:01 “So here.”\n\
-                 #2 0:03 tapped “Settings” (x 0.10, y 0.90)\n\
+                 #2 0:03 tapped “Settings”\n\
                  #3 0:08 ⟨Settings › Experimental⟩ (tapped “Back”) “Go back.”\n\
                  · 0:09 server → mini\n\
                  #4 0:20 “Done.”\n"
@@ -2550,5 +2603,17 @@ mod tests {
         assert!(summary.starts_with(&format!(
             "Scrawl 0:25 · iPhone · OpenCode (354)\nFiles: /recordings/phone\n{LOOK_AT_IMAGES}\n#1 0:01 “So here.”\n"
         )));
+
+        let video_prompt = video_prompt_markdown(
+            &bundle,
+            std::path::Path::new("/recordings/phone"),
+            std::path::Path::new("/recordings/phone/agent.mp4"),
+        );
+        assert_eq!(
+            video_prompt,
+            "Scrawl 0:25 · iPhone · OpenCode (354)\n\
+             Video (screen, red drawings, and voice audio): /recordings/phone/agent.mp4\n\
+             Watch and listen to agent.mp4 directly before acting; only inspect frames/ if a tiny detail needs zooming. Files: /recordings/phone\n"
+        );
     }
 }

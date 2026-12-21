@@ -356,9 +356,31 @@ enum Command {
         /// was drawn on, and id, for `scrawl zoom --mark`.
         #[arg(long)]
         marks: bool,
+        /// Output format override: `compact`, `detailed`, or `video`.
+        #[arg(long)]
+        mode: Option<String>,
         /// Turn an experiment on for this summary (e.g. `agentContext`). Repeatable.
         #[arg(long = "experiment", value_name = "NAME")]
         experiments: Vec<String>,
+    },
+    /// Build or reuse `<bundle>/agent.mp4` (burned-in red ink, clicks, and synced voice audio)
+    /// and print (or copy) a short prompt for native video + audio AI models like Gemini.
+    Video {
+        /// Path to `.scrawl` bundle directory or `latest`.
+        #[arg(default_value = "latest")]
+        bundle: PathBuf,
+        /// Frame rate (default: config `videoFps`, 2 fps).
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Longest side in pixels (default: 1280).
+        #[arg(long)]
+        size: Option<u32>,
+        /// Copy the video prompt to the clipboard.
+        #[arg(long)]
+        clipboard: bool,
+        /// Re-encode `agent.mp4` even if a cached copy already exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Extract a dense burst of frames from a `.scrawl` bundle's time range (`M:SS` or seconds).
     Frames {
@@ -1713,14 +1735,18 @@ fn main() -> Result<()> {
                 .map(windows::WindowLogger::stop)
                 .unwrap_or_default();
             if cfg!(target_os = "macos") {
-                let front = (target.mode != CaptureMode::Window)
+                let front_info = (target.mode != CaptureMode::Window)
                     .then(capture::frontmost_app_info)
-                    .flatten()
-                    .and_then(|(_, _, id)| id);
-                activity.page_url =
-                    routing::capture_url(front.as_deref(), target.bundle_id.as_deref())
-                        .as_deref()
-                        .and_then(routing::page_address);
+                    .flatten();
+                let front_pid = front_info.as_ref().map(|(pid, _, _)| *pid);
+                let front = front_info.and_then(|(_, _, id)| id);
+                activity.page_url = routing::capture_url_for_pid(
+                    front_pid,
+                    front.as_deref(),
+                    target.bundle_id.as_deref(),
+                )
+                .as_deref()
+                .and_then(routing::page_address);
             }
             let recorded_audio = audio.and_then(|a| a.stop().ok());
             let (_dir, _bundle, summary) = finalize_capture_bundle(
@@ -2115,6 +2141,7 @@ fn main() -> Result<()> {
             bundle,
             json,
             marks,
+            mode,
             experiments,
         } => {
             for name in &experiments {
@@ -2135,9 +2162,41 @@ fn main() -> Result<()> {
                 }
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&loaded)?);
+            } else if let Some(raw_mode) = mode.as_deref() {
+                let parsed = handoff::PasteMode::parse(raw_mode).with_context(|| {
+                    format!("Unknown --mode `{raw_mode}` (expected compact, detailed, or video)")
+                })?;
+                match parsed {
+                    handoff::PasteMode::Video => {
+                        let video = handoff::ensure_agent_video(&dir, None, None, false)?;
+                        print!("{}", sketch::video_prompt_markdown(&loaded, &dir, &video));
+                    }
+                    handoff::PasteMode::Detailed => {
+                        print!("{}", sketch::summary_markdown_with(&loaded, &dir, true));
+                    }
+                    handoff::PasteMode::Compact | handoff::PasteMode::Auto => {
+                        print!("{}", sketch::summary_markdown_with(&loaded, &dir, false));
+                    }
+                }
             } else {
                 print!("{}", summary_markdown(&loaded, &dir));
             }
+            Ok(())
+        }
+        Command::Video {
+            bundle,
+            fps,
+            size,
+            clipboard,
+            force,
+        } => {
+            let (dir, loaded) = handoff::load_bundle(&bundle)?;
+            let video = handoff::ensure_agent_video(&dir, fps, size, force)?;
+            let prompt = sketch::video_prompt_markdown(&loaded, &dir, &video);
+            if clipboard {
+                handoff::copy_string_to_clipboard(&prompt)?;
+            }
+            print!("{prompt}");
             Ok(())
         }
         Command::Clean {
