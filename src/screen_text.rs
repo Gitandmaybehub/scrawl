@@ -170,10 +170,13 @@ impl Found {
     }
 }
 
-/// Whether text is read at all: the experiment is on, on macOS (Vision). Callers check it before
-/// starting any work for `read`.
+/// Whether text is read at all: only in `detailed` paste mode (or when `agentContext` is forced
+/// via `--experiment`), on macOS (Vision). Skipping Vision OCR in `compact` / `auto` / `video`
+/// modes saves 1-3 seconds on every finish.
 pub fn enabled() -> bool {
-    cfg!(target_os = "macos") && crate::handoff::experiment(EXPERIMENT)
+    cfg!(target_os = "macos")
+        && (crate::handoff::paste_mode() == crate::handoff::PasteMode::Detailed
+            || crate::handoff::experiment_overridden(EXPERIMENT))
 }
 
 /// Reads the text under the marks and drags nothing named yet from `movie` (whose clock starts

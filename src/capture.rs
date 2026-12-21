@@ -1476,6 +1476,20 @@ pub fn is_frontmost_terminal() -> bool {
     .any(|needle| a.contains(needle) || b.contains(needle))
 }
 
+/// Whether the frontmost app supports reading native video + audio files (such as Antigravity).
+pub fn is_frontmost_video_agent() -> bool {
+    let Some((_pid, app, bundle_id)) = frontmost_app_info() else {
+        return false;
+    };
+    is_video_agent_app(&app, bundle_id.as_deref())
+}
+
+pub(crate) fn is_video_agent_app(app: &str, bundle_id: Option<&str>) -> bool {
+    let a = app.to_ascii_lowercase();
+    let b = bundle_id.unwrap_or_default().to_ascii_lowercase();
+    b == "com.google.antigravity" || a == "antigravity"
+}
+
 /// Writes all bundle artifacts (`scrawl.json`, `summary.md`, `contact-sheet.png`, `frames/frame-XX.png`)
 /// into a new or specified `.scrawl` bundle directory.
 pub fn write_bundle_artifacts(

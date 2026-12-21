@@ -12,12 +12,19 @@ Scrawl records someone's screen, voice, clicks and red ink, then packs the resul
 ```text
 Scrawl 0:33 · Google Chrome “Book a Detail” · https://example.com/book
 Files: /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl
-Look at contact-sheet.png and frames/ (cropped, whole screen in frames-full/) before changing anything, since the marks only make sense on the pictures.
+Use contact-sheet.png first (already attached if pasted); only open a specific frames/frame-NN.png (uncropped in frames-full/) or run scrawl zoom when a detail is unreadable or moving.
 #1 0:04 (clicked “New tab”) “Command T should make a tab here.”
 #2 0:14 ⚑ “Okay,”
-✎① 0:11 circled text “Book Now” “make this bigger”
-✎② 0:12 marked near text “Yelp” “and use the Yelp logo here.”
-· 0:13 scrolled down “See how these fade?”
+✎① 0:11 “make this bigger”
+✎② 0:12 “and use the Yelp logo here.”
+```
+
+Or, in native video mode (for models that read `.mp4` with audio directly, such as Gemini in Antigravity):
+
+```text
+Scrawl 0:21 · Google Chrome “Book a Detail” · https://example.com/book
+Video (screen, red drawings, and voice audio): /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl/agent.mp4
+Watch and listen to agent.mp4 directly before acting; only inspect frames/ if a tiny detail needs zooming. Files: /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl
 ```
 
 - Line 1 is the length, the app and window, and the page address for a browser. `Files:` is the bundle folder.
@@ -34,9 +41,10 @@ Refer to moments as "#2 0:14" so the person can find them on the contact sheet.
 
 ## Reading a bundle
 
-1. Look at `contact-sheet.png` first (it's often attached already). Keyframes run left to right, top to bottom, each numbered in a white chip in a top corner.
-2. Speech recognition mishears names and code terms, so trust the screen when it and the words disagree.
-3. `frames/frame-03.png` is #3 at full size. Uncropped screens are in `frames-full/`.
+1. If the paste points at `agent.mp4` (`Video (screen, red drawings, and voice audio): ...`), open that single video file directly with your file/media reader (when your model supports video + audio) instead of opening `frames/` or `summary.md`.
+2. Otherwise, look at `contact-sheet.png` first (it is already attached when pasted with the shortcut, so do not open it a second time). Keyframes run left to right, top to bottom, each numbered in a white chip in a top corner.
+3. Stay token-efficient: do **not** open every PNG in `frames/` or `frames-full/` by default. Only open the one or two specific `frames/frame-NN.png` images (or run `scrawl zoom`) where small text, a tiny detail, or motion is actually unclear on the contact sheet.
+4. Speech recognition mishears names and code terms, so trust the screen when it and the words disagree.
 
 What the drawings mean:
 
@@ -70,8 +78,10 @@ It prints the path of a PNG sheet of frames around that moment, the time of each
 
 ```sh
 scrawl inspect <bundle>               # summary.md, the text above
+scrawl inspect <bundle> --mode compact|detailed|video
 scrawl inspect <bundle> --json        # scrawl.json
 scrawl inspect <bundle> --marks       # the marks, numbered as in the text [--json]
+scrawl video <bundle> [--fps 2] [--size 1280] [--clipboard]  # compact burned-in agent.mp4 + 3-line prompt
 scrawl frames <bundle> --from 0:04 --to 0:06 [--fps 4]   # plain PNGs of a range; prints their paths
 scrawl send <bundle> --session ses_…  # queue the capture into an OpenCode session
 scrawl send <bundle> --clipboard      # copy the summary text to the clipboard

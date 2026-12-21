@@ -627,6 +627,7 @@ pub struct View {
     pub lower_playback: bool,
     pub playback_level: u8,
     pub video_export: bool,
+    pub paste_mode: String,
     pub retention: RetentionView,
     /// How much the captures folder takes, once measured.
     pub captures_size: Option<String>,
@@ -1196,6 +1197,11 @@ impl Panel {
             ("autoSend" | "videoExport" | "lowerPlayback", serde_json::Value::Bool(on)) => {
                 write(key, (*on).into())
             }
+            ("pasteMode", serde_json::Value::String(mode)) => {
+                if let Some(parsed) = crate::handoff::PasteMode::parse(mode) {
+                    write("pasteMode", parsed.as_str().into());
+                }
+            }
             ("playbackLevel", serde_json::Value::Number(level))
                 if level.as_u64().is_some_and(|n| n <= 100) =>
             {
@@ -1369,6 +1375,7 @@ impl Panel {
                 command,
             },
             video_export: config.video_export.unwrap_or(false),
+            paste_mode: crate::handoff::paste_mode_from(&config).as_str().to_owned(),
             retention: RetentionView {
                 preset: policy.preset().map(preset_id),
                 options: crate::retention::Preset::ALL

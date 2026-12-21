@@ -37,3 +37,7 @@ pub fn apply(_hits: &HashMap<Target, Hit>, _events: &mut [InteractionEvent], _st
 pub fn stroke_probe_point(_stroke: &Stroke, _frame: TargetFrame) -> Option<(f64, f64)> {
     None
 }
+
+pub fn window_document_url(_pid: i32) -> Option<String> {
+    None
+}
