@@ -428,6 +428,7 @@ enum MenuAction {
     ToggleCapture,
     ChooseTarget,
     OpenLatest,
+    PasteVideo,
     OpenInbox(PathBuf),
     ExportVideo,
     Settings,
@@ -904,6 +905,36 @@ impl ScrawlCoordinator {
             if let Err(err) = crate::handoff::paste_bundle_image_and_text(&dir) {
                 scrawl_log(format!("paste_bundle_image_and_text error: {err}"));
             }
+        });
+    }
+
+    /// Renders/reuses `<bundle>/agent.mp4` (burned-in drawings, clicks, and synced voice) and
+    /// pastes the short video prompt into the active app.
+    pub fn paste_latest_as_video(&mut self, cx: &mut Context<Self>) {
+        if !crate::capture::accessibility_granted() {
+            scrawl_log("Paste Latest as Video without Accessibility; asking for it");
+            self.gate
+                .defer(vec![crate::onboarding::Permission::Accessibility]);
+            return;
+        }
+        let dir = self.take_paste_target();
+        self.keep_pending_send(&dir);
+        if matches!(self.island_phase, IslandPhase::Completed { .. }) {
+            self.dismiss_island(cx);
+        }
+        std::thread::spawn(move || {
+            let say = |text: Option<String>| {
+                if let Ok(mut status) = EXPORT_STATUS.lock() {
+                    *status = text;
+                }
+            };
+            say(Some("Preparing video…".into()));
+            if let Err(err) = crate::handoff::paste_bundle_as_video(&dir) {
+                scrawl_log(format!("paste_bundle_as_video error: {err:#}"));
+                say(Some("Video paste failed".into()));
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            say(None);
         });
     }
 
@@ -2806,14 +2837,15 @@ impl ScrawlCoordinator {
         let smart = crate::handoff::experiment(crate::routing::SMART_ROUTING);
         let screen = matches!(source, CaptureSource::Screen { .. });
         // A window capture is of that window's app, whatever is in front at the end.
-        let front = screen
+        let front_info = screen
             .then(|| {
                 (target.mode != CaptureMode::Window)
                     .then(crate::capture::frontmost_app_info)
                     .flatten()
-                    .and_then(|(_, _, id)| id)
             })
             .flatten();
+        let front_pid = front_info.as_ref().map(|(pid, _, _)| *pid);
+        let front = front_info.and_then(|(_, _, id)| id);
         let captured = target.bundle_id.clone();
         let finish_started = Instant::now();
         // The page a browser capture ended on names it in the summary; it is read beside the
@@ -2821,7 +2853,7 @@ impl ScrawlCoordinator {
         let page = (screen && cfg!(target_os = "macos")).then(|| {
             let (front, captured) = (front.clone(), captured.clone());
             std::thread::spawn(move || {
-                crate::routing::capture_url(front.as_deref(), captured.as_deref())
+                crate::routing::capture_url_for_pid(front_pid, front.as_deref(), captured.as_deref())
                     .as_deref()
                     .and_then(crate::routing::page_address)
             })
@@ -2925,6 +2957,31 @@ impl ScrawlCoordinator {
                     if let Ok((dir, bundle, _)) = finalized {
                         frame_count = bundle.keyframes.len();
                         let _ = crate::handoff::copy_bundle_to_clipboard(&dir);
+                        let mode = crate::handoff::paste_mode();
+                        let prerender = mode == crate::handoff::PasteMode::Video
+                            || (mode == crate::handoff::PasteMode::Auto
+                                && bundle.duration_ms
+                                    <= crate::handoff::video_max_seconds().saturating_mul(1_000));
+                        if prerender {
+                            let video_dir = dir.clone();
+                            let update_clip = mode == crate::handoff::PasteMode::Video;
+                            let _ = std::thread::Builder::new()
+                                .name("scrawl-agent-video".into())
+                                .spawn(move || {
+                                    match crate::handoff::ensure_agent_video(
+                                        &video_dir, None, None, false,
+                                    ) {
+                                        Ok(_) if update_clip => {
+                                            let _ =
+                                                crate::handoff::copy_bundle_to_clipboard(&video_dir);
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => scrawl_log(format!(
+                                            "agent.mp4 pre-render failed: {err:#}"
+                                        )),
+                                    }
+                                });
+                        }
                         coord.completed_dir = Some(dir.clone());
                         coord.last_local_capture_ms = crate::now_epoch_ms();
                         if route.is_some() || look.is_some() {
@@ -5468,6 +5525,13 @@ pub fn run_app(
                                         });
                                         open_review_window(&loop_coord, cx);
                                     }
+                                }
+                                MenuAction::PasteVideo => {
+                                    loop_coord.update(cx, |coord, cx| {
+                                        if !coord.is_recording() && !coord.is_selecting() {
+                                            coord.paste_latest_as_video(cx);
+                                        }
+                                    });
                                 }
                                 MenuAction::OpenInbox(path) => {
                                     let loaded = crate::handoff::load_bundle(&path).ok();

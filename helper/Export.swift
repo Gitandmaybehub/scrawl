@@ -103,7 +103,7 @@ enum ExportInk {
     return 1 - u * u * (3 - 2 * u)
   }
 
-  static func draw(_ ctx: CGContext, t: Double, view: ExportView, ink: ExportPlan.Ink) {
+  static func draw(_ ctx: CGContext, t: Double, view: ExportView, ink: ExportPlan.Ink, fps: Int) {
     let s = view.scale
     let k = ink.k
     ctx.setLineCap(.round)
@@ -190,10 +190,12 @@ enum ExportInk {
       ctx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
     }
     let u = k * s
+    // Keep click ripples visible for at least one frame at low fps (e.g. 2 fps agent videos).
+    let rippleWindow = max(350.0, 1000.0 / Double(max(1, fps)) * 1.15)
     for ripple in ink.ripples {
       let age = t - ripple.t
-      guard age >= 0, age < 350 else { continue }
-      let p = age / 350
+      guard age >= 0, age < rippleWindow else { continue }
+      let p = age / rippleWindow
       let grow = 1 - pow(1 - p, 3)
       let a = (1 - p) * (1 - p)
       let c = view.point(ripple.x, ripple.y)
@@ -408,7 +410,7 @@ final class ExportFrames: @unchecked Sendable {
     ctx.translateBy(x: 0, y: oh)
     ctx.scaleBy(x: 1, y: -1)
     ctx.setShouldAntialias(true)
-    ExportInk.draw(ctx, t: ms, view: view, ink: plan.ink)
+    ExportInk.draw(ctx, t: ms, view: view, ink: plan.ink, fps: plan.fps)
   }
 }
 
@@ -435,10 +437,11 @@ enum Exporter {
     writer.shouldOptimizeForNetworkUse = true
     let hevc = plan.codec == "hevc"
     let pixels = Double(plan.width * plan.height) * Double(plan.fps)
-    let bitRate = Int(min(18_000_000, max(1_500_000, pixels * (hevc ? 0.045 : 0.065))))
+    let minBitRate = plan.fps <= 6 ? 250_000.0 : 1_500_000.0
+    let bitRate = Int(min(18_000_000, max(minBitRate, pixels * (hevc ? 0.045 : 0.065))))
     var compression: [String: Any] = [
       AVVideoAverageBitRateKey: bitRate,
-      AVVideoMaxKeyFrameIntervalDurationKey: 2,
+      AVVideoMaxKeyFrameIntervalDurationKey: plan.fps <= 6 ? 10 : 2,
       AVVideoExpectedSourceFrameRateKey: plan.fps,
       AVVideoAllowFrameReorderingKey: true,
     ]
@@ -488,7 +491,7 @@ enum Exporter {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 48000,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 96000,
+            AVEncoderBitRateKey: plan.fps <= 6 ? 64000 : 96000,
           ])
           input.expectsMediaDataInRealTime = false
           writer.add(input)
@@ -545,7 +548,8 @@ enum Exporter {
 
     let written = try await AVURLAsset(url: outURL).load(.duration).seconds
     let expected = Double(plan.durationMs) / 1000
-    guard abs(written - expected) < 0.25 else {
+    let tolerance = max(0.25, 1.0 / Double(max(1, plan.fps)) + 0.15)
+    guard abs(written - expected) < tolerance else {
       try? FileManager.default.removeItem(at: outURL)
       throw HelperError(String(format: "The export is %.2f s long, the recording %.2f s", written, expected))
     }

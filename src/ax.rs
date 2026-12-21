@@ -68,6 +68,8 @@ pub struct Hit {
 
 impl Hit {
     /// `“New Tab” #tab-new in main.rs`: what `Click.label` holds (the role goes in `Click.role`).
+    /// A document name alone never names an element (otherwise every unlabelled web `group`
+    /// repeats `in <page>` on every line and blocks screen-text OCR).
     pub fn label_text(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(label) = &self.label {
@@ -76,22 +78,48 @@ impl Hit {
         if let Some(id) = &self.identifier {
             parts.push(format!("#{id}"));
         }
+        if parts.is_empty() {
+            return None;
+        }
         if let Some(doc) = &self.document {
             parts.push(format!("in {doc}"));
         }
-        (!parts.is_empty()).then(|| parts.join(" "))
+        Some(parts.join(" "))
     }
 
     /// `button “Area” #area`: what `Stroke.on` holds. `None` when the element has nothing to name
-    /// it by but its role, except an input field, which is named by its kind alone (`search
-    /// field`, shown unquoted) so its typed value is never read off the screen either
-    /// (`crate::screen_text`).
+    /// it by but its role or is a generic container (`group`, `main`, `web area`) with no human
+    /// label, except an input field, which is named by its kind alone (`search field`, shown
+    /// unquoted) so its typed value is never read off the screen either (`crate::screen_text`).
     pub fn on_text(&self) -> Option<String> {
-        match self.label_text() {
-            Some(text) => Some(format!("{} {text}", self.role)),
-            None => self.field.map(str::to_owned),
+        if let Some(field) = self.field {
+            return match self.label_text() {
+                Some(text) => Some(format!("{} {text}", self.role)),
+                None => Some(field.to_owned()),
+            };
         }
+        if is_generic_container(&self.role) && self.label.is_none() {
+            return None;
+        }
+        self.label_text().map(|text| format!("{} {text}", self.role))
     }
+}
+
+/// Container roles that add no meaning unless they carry a human label (otherwise Chrome floods
+/// summaries with `group #rcnt` or `main #main-content` and prevents OCR from reading real text).
+fn is_generic_container(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "group"
+            | "main"
+            | "web area"
+            | "scroll area"
+            | "region"
+            | "section"
+            | "generic"
+            | "unknown"
+            | "element"
+    )
 }
 
 /// One line, at most `MAX_CHARS`.
@@ -291,10 +319,61 @@ pub fn hit_test(x: f64, y: f64) -> Option<Hit> {
     crate::win::uia::hit_test(x, y, LOOKUP_BUDGET)
 }
 
-/// `file:///Users/kit/src/main.rs` → `main.rs`.
+#[cfg(target_os = "macos")]
+fn first_window_element(app: AxElement) -> Option<Owned> {
+    use core_foundation::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
+    if let Some(win) = element_attribute(app, "AXFocusedWindow")
+        .or_else(|| element_attribute(app, "AXMainWindow"))
+    {
+        return Some(win);
+    }
+    let windows = attribute(app, "AXWindows")?;
+    if unsafe { core_foundation::base::CFGetTypeID(windows.0) } != unsafe { CFArrayGetTypeID() } {
+        return None;
+    }
+    let count = unsafe { CFArrayGetCount(windows.0.cast()) };
+    if count <= 0 {
+        return None;
+    }
+    let first = unsafe { CFArrayGetValueAtIndex(windows.0.cast(), 0) } as CFTypeRef;
+    if first.is_null()
+        || unsafe { core_foundation::base::CFGetTypeID(first) } != unsafe { AXUIElementGetTypeID() }
+    {
+        return None;
+    }
+    unsafe { core_foundation::base::CFRetain(first) };
+    Some(Owned(first))
+}
+
+/// The active window's `AXDocument` URL for a specific macOS process PID (e.g. the real Chrome
+/// process being captured, rather than a headless background browser sharing its bundle ID).
+#[cfg(target_os = "macos")]
+pub fn window_document_url(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+    unsafe { AXUIElementSetMessagingTimeout(app.0, MESSAGE_TIMEOUT_S) };
+    let window = first_window_element(app.0)?;
+    let url = string_attribute(window.0, "AXDocument")?;
+    let trimmed = url.trim();
+    (trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://"))
+    .then(|| trimmed.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn window_document_url(_pid: i32) -> Option<String> {
+    None
+}
+
+/// `file:///Users/kit/src/main.rs` → `main.rs`. Web URLs (`http://`, `https://`) return `None`,
+/// because the browser page address is already on line 1 of the summary and repeating it on every
+/// click or mark bloats agent prompts.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn document_name(url: &str) -> Option<String> {
-    let path = url.strip_prefix("file://").unwrap_or(url);
+    let path = url.strip_prefix("file://")?;
     let name = path.trim_end_matches('/').rsplit('/').next()?;
     let decoded = percent_decode(name);
     (!decoded.is_empty()).then_some(decoded)
@@ -528,6 +607,34 @@ mod tests {
             document_name("file:///Users/k/My%20Notes.md").as_deref(),
             Some("My Notes.md")
         );
+        assert_eq!(
+            document_name("https://example.com/search?q=foo&bar=baz"),
+            None,
+            "web URLs belong on line 1, never repeated on every click or mark"
+        );
+        let group_with_doc = Hit {
+            role: "group".into(),
+            document: Some("book".into()),
+            ..Hit::default()
+        };
+        assert_eq!(group_with_doc.label_text(), None);
+        assert_eq!(group_with_doc.on_text(), None);
+        let group_with_id = Hit {
+            role: "group".into(),
+            identifier: Some("rcnt".into()),
+            ..Hit::default()
+        };
+        assert_eq!(
+            group_with_id.on_text(),
+            None,
+            "generic containers with only a DOM id are noise"
+        );
+        let main_with_id = Hit {
+            role: "main".into(),
+            identifier: Some("main-content".into()),
+            ..Hit::default()
+        };
+        assert_eq!(main_with_id.on_text(), None);
     }
 
     #[test]
