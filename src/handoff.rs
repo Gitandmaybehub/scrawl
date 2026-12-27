@@ -603,6 +603,10 @@ pub struct Config {
     /// Where new captures go (`default_captures_dir`); absent keeps the built-in folder.
     #[serde(default)]
     pub captures_dir: Option<String>,
+    /// Case-insensitive whole-word text replacements applied to transcripts
+    /// (`{"heard": "meant"}`), empty by default.
+    #[serde(default)]
+    pub transcript_replacements: std::collections::BTreeMap<String, String>,
 }
 
 impl Config {
@@ -1017,6 +1021,26 @@ pub fn apple_locale_from(config: &Config) -> Option<String> {
         .and_then(crate::speech_model::locale_id)
 }
 
+/// Configured whole-word transcript replacements (`transcriptReplacements` in `config.json`),
+/// sorted longest-first so multi-word entries run before shorter ones. Empty in tests.
+pub fn transcript_replacements() -> Vec<(String, String)> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    transcript_replacements_from(&config())
+}
+
+pub fn transcript_replacements_from(config: &Config) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = config
+        .transcript_replacements
+        .iter()
+        .filter(|(heard, _)| !heard.trim().is_empty())
+        .map(|(heard, meant)| (heard.clone(), meant.clone()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    pairs
+}
+
 /// The command transcriber's program (`transcribeCommand`, `transcribeTimeoutSeconds`), read
 /// on its own from the config file.
 pub fn transcribe_command()
@@ -1070,16 +1094,33 @@ pub fn set_config_value_in(path: &Path, key: &str, value: serde_json::Value) -> 
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let mut body = serde_json::to_vec_pretty(&config)?;
-    body.push(b'\n');
-    fs::write(&tmp, body)?;
+    use std::io::Write as _;
+    // Remove any legacy shared temp file without ever opening it for writing.
+    let _ = fs::remove_file(path.with_extension("json.tmp"));
+    let tmp = path.with_extension(format!("{}.tmp", crate::make_bundle_id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("Could not create {}", tmp.display()))?;
+    let cleanup = RemoveOnDrop(tmp);
+    serde_json::to_writer_pretty(&mut file, &config)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&cleanup.0, path).with_context(|| format!("Could not write {}", path.display()))?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Bundle IDs whose `Documents/Scrawl` (and legacy `Documents/Tether`) container the USB watcher
@@ -2168,6 +2209,88 @@ mod tests {
             load_config_from(&config_path).ingest_token.as_deref(),
             Some(token.as_str())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_setting_writes_private_temp_file_and_leaves_no_tmp() {
+        use std::io::{Read as _, Seek as _};
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::write(&path, br#"{"ingestToken":"secret-token-for-test"}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let legacy_tmp = path.with_extension("json.tmp");
+        fs::write(&legacy_tmp, b"").unwrap();
+        fs::set_permissions(&legacy_tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        // A reader holding the legacy temp file open must never see the token.
+        let mut held = fs::File::open(&legacy_tmp).unwrap();
+
+        set_config_value_in(&path, "autoSend", serde_json::Value::Bool(false)).unwrap();
+
+        let mut seen = String::new();
+        held.rewind().unwrap();
+        held.read_to_string(&mut seen).unwrap();
+        assert!(
+            !seen.contains("secret-token-for-test"),
+            "held descriptor saw the token"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let config = load_config_from(&path);
+        assert_eq!(
+            config.ingest_token.as_deref(),
+            Some("secret-token-for-test")
+        );
+        assert_eq!(config.auto_send, Some(false));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn failed_setting_rename_leaves_no_temporary_copy() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::create_dir(&path).unwrap();
+        assert!(set_config_value_in(&path, "autoSend", false.into()).is_err());
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn transcript_replacements_default_empty_and_load_from_config() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        assert!(transcript_replacements_from(&load_config_from(&path)).is_empty());
+
+        fs::write(
+            &path,
+            br#"{"autoSend":false,"transcriptReplacements":{"A&B":"ANB","A & B":"ANB","   ":"ignored"}}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&path);
+        assert_eq!(cfg.auto_send, Some(false));
+        assert_eq!(
+            transcript_replacements_from(&cfg),
+            vec![
+                ("A & B".to_owned(), "ANB".to_owned()),
+                ("A&B".to_owned(), "ANB".to_owned()),
+            ]
+        );
+
+        fs::write(
+            &path,
+            br#"{"autoSend":false,"transcriptReplacements":"bad"}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&path);
+        assert_eq!(cfg.auto_send, Some(false));
+        assert!(transcript_replacements_from(&cfg).is_empty());
     }
 
     #[test]
