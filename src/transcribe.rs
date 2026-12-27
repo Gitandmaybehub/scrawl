@@ -151,30 +151,33 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
                 .unwrap_or_else(|| apple(wav))
         },
     );
-    fix_names(&mut transcript);
+    let replacements = crate::handoff::transcript_replacements();
+    fix_names(&mut transcript, &replacements);
     transcript
 }
 
-/// Names every engine mishears, as (heard, meant). Speech models hear his business, GNG, as
-/// the more common "G&G". Matched whole-word and case-insensitively; the spoken spacing
-/// "G & G" is caught too.
-const NAME_FIXES: &[(&str, &str)] = &[("G&G", "GNG"), ("G & G", "GNG")];
-
-/// Fixes misheard names in the text, the segments and the word timings alike, so the summary,
-/// `scrawl.json` and phrase lookups (`zoom --at`) all agree.
-fn fix_names(transcript: &mut TranscriptData) {
-    transcript.text = fix_names_in(&transcript.text);
+/// Applies user-configured whole-word, case-insensitive replacements (`transcriptReplacements`
+/// in `~/.config/scrawl/config.json`) to the transcript text, segments, and word timings so the
+/// summary, `scrawl.json`, and phrase lookups (`zoom --at`) all agree.
+fn fix_names(transcript: &mut TranscriptData, replacements: &[(String, String)]) {
+    if replacements.is_empty() {
+        return;
+    }
+    transcript.text = fix_names_in(&transcript.text, replacements);
     for segment in &mut transcript.segments {
-        segment.text = fix_names_in(&segment.text);
+        segment.text = fix_names_in(&segment.text, replacements);
     }
     for word in &mut transcript.words {
-        word.text = fix_names_in(&word.text);
+        word.text = fix_names_in(&word.text, replacements);
     }
 }
 
-fn fix_names_in(text: &str) -> String {
+fn fix_names_in(text: &str, replacements: &[(String, String)]) -> String {
     let mut out = text.to_string();
-    for (heard, meant) in NAME_FIXES {
+    for (heard, meant) in replacements {
+        if heard.is_empty() {
+            continue;
+        }
         let lower = out.to_ascii_lowercase();
         let needle = heard.to_ascii_lowercase();
         let mut fixed = String::with_capacity(out.len());
@@ -325,30 +328,36 @@ mod tests {
     }
 
     #[test]
-    fn misheard_gng_is_written_gng_everywhere() {
+    fn configured_transcript_replacements_apply_everywhere() {
+        let replacements = vec![
+            ("A & B".to_owned(), "ANB".to_owned()),
+            ("A&B".to_owned(), "ANB".to_owned()),
+            ("".to_owned(), "ignored".to_owned()),
+        ];
         assert_eq!(
-            fix_names_in("So the G&G robot. To get G&G. g&g and G & G"),
-            "So the GNG robot. To get GNG. GNG and GNG"
+            fix_names_in("So the A&B app. To open A&B. a&b and A & B", &replacements),
+            "So the ANB app. To open ANB. ANB and ANB"
         );
-        assert_eq!(fix_names_in("AG&GX stays"), "AG&GX stays");
+        assert_eq!(fix_names_in("AA&BX stays", &replacements), "AA&BX stays");
+        assert_eq!(fix_names_in("the A&B app", &[]), "the A&B app");
         let mut transcript = TranscriptData {
-            text: "the G&G robot".into(),
+            text: "the A&B app".into(),
             segments: vec![crate::model::TranscriptSegment {
                 t0: 0,
                 t1: 1,
-                text: "the G&G robot".into(),
+                text: "the A&B app".into(),
             }],
             words: vec![crate::model::WordTiming {
                 t0: 0,
                 t1: 1,
-                text: "G&G.".into(),
+                text: "A&B.".into(),
             }],
             ..Default::default()
         };
-        fix_names(&mut transcript);
-        assert_eq!(transcript.text, "the GNG robot");
-        assert_eq!(transcript.segments[0].text, "the GNG robot");
-        assert_eq!(transcript.words[0].text, "GNG.");
+        fix_names(&mut transcript, &replacements);
+        assert_eq!(transcript.text, "the ANB app");
+        assert_eq!(transcript.segments[0].text, "the ANB app");
+        assert_eq!(transcript.words[0].text, "ANB.");
     }
 
     #[test]

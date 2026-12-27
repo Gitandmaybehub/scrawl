@@ -2012,7 +2012,13 @@ pub fn post_synthetic_click(screen_x: f64, screen_y: f64) {
     }
 }
 
-/// 120 Hz poller of modifier flags and mouse buttons, neither of which needs a permission, so
+/// How long the input poller waits between looks: every 8 ms while a capture draws and clicks,
+/// and 32 ms the rest of the day, when it only keeps up with which keys are held.
+fn poll_pause(recording: bool) -> Duration {
+    Duration::from_millis(if recording { 8 } else { 32 })
+}
+
+/// Poller (120 Hz in a capture) of modifier flags and mouse buttons, neither of which needs a permission, so
 /// Shift-laser (`⇧` + move) and Shift-drag ink (`⇧` + drag) work across all apps (including
 /// Karabiner's virtual HID). Every 500 ms it also keeps the key tap in step with Accessibility.
 /// Key codes are never polled: reading them is Input Monitoring's. A plain drag with the
@@ -2022,11 +2028,10 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
     let mut prev_shift_ink = false;
     let mut await_shift_release = false;
     let mut pen_press: Option<(f64, f64)> = None;
-    let mut prev_mod_mask = 0_u8;
     let mut prev_buttons = [false; 2];
     let mut last_tap_check: Option<Instant> = None;
     loop {
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(poll_pause(telemetry.active.load(Ordering::Acquire)));
         if last_tap_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             check_key_tap(&telemetry);
             last_tap_check = Some(Instant::now());
@@ -2042,14 +2047,6 @@ fn run_global_hid_poller(telemetry: Arc<SharedCaptureTelemetry>) {
             await_shift_release = false;
         } else if cmd || ctrl || alt {
             await_shift_release = true;
-        }
-        let mod_mask =
-            (u8::from(cmd) << 3) | (u8::from(ctrl) << 2) | (u8::from(alt) << 1) | u8::from(shift);
-        if mod_mask != prev_mod_mask {
-            scrawl_log(format!(
-                "hid_poller: cmd={cmd} ctrl={ctrl} alt={alt} shift={shift}"
-            ));
-            prev_mod_mask = mod_mask;
         }
 
         let buttons = unsafe {
@@ -2220,6 +2217,12 @@ fn ansi_key_char(keycode: u16) -> Option<char> {
 mod tests {
     use super::*;
     use crate::model::TargetFrame;
+
+    #[test]
+    fn the_input_poller_is_quick_only_in_a_capture() {
+        assert_eq!(poll_pause(true), Duration::from_millis(8));
+        assert_eq!(poll_pause(false), Duration::from_millis(32));
+    }
 
     #[test]
     fn shortcut_keys_are_named_by_the_layout_not_their_qwerty_position() {

@@ -13,6 +13,7 @@ mod types;
 
 pub use self::types::{PillAction, PillSnapshot, PillStyle};
 
+use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,11 +296,45 @@ struct SharedNativePill {
     state: Mutex<PillRuntimeState>,
     tick_queued: AtomicBool,
     alive: AtomicBool,
+    /// Main thread only.
+    clock: OnceCell<PillClock>,
+}
+
+/// The capsule's display link. It runs only while the capsule shows: the panel lives on after a
+/// capture, and ticking it hidden cost 3% of a core around the clock. Main thread only.
+struct PillClock {
+    link: CVDisplayLink,
+    on: Cell<bool>,
+}
+
+impl PillClock {
+    fn new(link: CVDisplayLink) -> Self {
+        Self {
+            link,
+            on: Cell::new(false),
+        }
+    }
+
+    /// Starts or stops the link; true when that changed it. A failed start is tried again at the
+    /// next `sync`.
+    fn run(&self, on: bool) -> bool {
+        if self.on.get() == on {
+            return false;
+        }
+        let done = if on {
+            self.link.start()
+        } else {
+            self.link.stop()
+        };
+        if done.is_ok() {
+            self.on.set(on);
+        }
+        done.is_ok()
+    }
 }
 
 pub struct NativePill {
     shared: Arc<SharedNativePill>,
-    display_link: Option<CVDisplayLink>,
     display_link_ctx: Option<*const SharedNativePill>,
     action_rx: flume::Receiver<PillAction>,
     window_num: u32,
@@ -404,12 +439,12 @@ impl NativePill {
             }),
             tick_queued: AtomicBool::new(false),
             alive: AtomicBool::new(true),
+            clock: OnceCell::new(),
         });
 
         // Draw initial transparent frame synchronously.
         shared.tick_main();
 
-        let mut display_link = None;
         let mut display_link_ctx = None;
         if let Ok(dl) = CVDisplayLink::from_active_cg_displays() {
             let ctx = Arc::into_raw(shared.clone());
@@ -421,8 +456,9 @@ impl NativePill {
             }
             .is_ok()
             {
-                let _ = dl.start();
-                display_link = Some(dl);
+                let clock = PillClock::new(dl);
+                clock.run(true);
+                let _ = shared.clock.set(clock);
                 display_link_ctx = Some(ctx);
             } else {
                 unsafe { drop(Arc::from_raw(ctx)) };
@@ -431,7 +467,6 @@ impl NativePill {
 
         Ok(Self {
             shared,
-            display_link,
             display_link_ctx,
             action_rx,
             window_num,
@@ -475,9 +510,9 @@ impl NativePill {
 
     /// Synchronizes coordinator state into the native pill model; the next `CVDisplayLink` tick
     /// advances springs and renders on the display refresh cadence (with main-loop fallback if
-    /// `CVDisplayLink` is paused).
+    /// `CVDisplayLink` is paused). Starts the link again when `tick_main` stopped it.
     pub fn sync(&self, snapshot: PillSnapshot) {
-        let mut needs_fallback_tick = self.display_link.is_none();
+        let mut needs_fallback_tick = self.shared.clock.get().is_none();
         if let Ok(mut st) = self.shared.state.lock() {
             if st.style != snapshot.style {
                 st.style = snapshot.style;
@@ -512,6 +547,12 @@ impl NativePill {
                     st.window.orderFrontRegardless();
                 }
             }
+            if !st.model.is_fully_hidden()
+                && self.shared.clock.get().is_some_and(|clock| clock.run(true))
+            {
+                // The time spent hidden is not a late frame.
+                st.last_tick_now = motion::now();
+            }
             if (motion::now() - st.last_tick_now) >= f64::from(0.045 * motion::time_scale()) {
                 needs_fallback_tick = true;
             }
@@ -543,8 +584,8 @@ impl NativePill {
 impl Drop for NativePill {
     fn drop(&mut self) {
         self.shared.alive.store(false, Ordering::SeqCst);
-        if let Some(ref dl) = self.display_link {
-            let _ = dl.stop();
+        if let Some(clock) = self.shared.clock.get() {
+            clock.run(false);
         }
         if let Ok(st) = self.shared.state.lock() {
             st.window.orderOut(None);
@@ -688,6 +729,11 @@ impl SharedNativePill {
         let animating = !st.model.is_at_rest()
             || matches!(st.model.pres, Pres::Processing);
         if !animating && !st.dirty {
+            if st.model.is_fully_hidden()
+                && let Some(clock) = self.clock.get()
+            {
+                clock.run(false);
+            }
             if motion::tracing() && !st.model.is_fully_hidden() {
                 let frame = st.model.frame();
                 st.emit_trace(&frame);
@@ -1408,6 +1454,130 @@ fn emit_elem_prims(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    extern "C" fn count_ticks(
+        _: CVDisplayLinkRef,
+        _: *const CVTimeStamp,
+        _: *const CVTimeStamp,
+        _: CVOptionFlags,
+        _: *mut CVOptionFlags,
+        context: *mut c_void,
+    ) -> CVReturn {
+        unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    /// The hidden capsule used to be ticked 60 times a second for as long as the app ran.
+    #[test]
+    fn the_clock_stops_ticking_and_starts_again() {
+        let Ok(link) = CVDisplayLink::from_active_cg_displays() else {
+            return; // no display on this machine
+        };
+        let ticks: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        unsafe {
+            link.set_output_callback(
+                count_ticks,
+                std::ptr::from_ref(ticks).cast_mut().cast::<c_void>(),
+            )
+        }
+        .expect("callback");
+        let clock = PillClock::new(link);
+        let ticks_in = |wait: u64| {
+            let before = ticks.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(wait));
+            ticks.load(Ordering::SeqCst) - before
+        };
+        assert!(clock.run(true));
+        assert!(!clock.run(true), "already running");
+        assert!(ticks_in(1500) > 0, "a shown capsule gets its frames");
+        assert!(clock.run(false));
+        ticks_in(100);
+        assert_eq!(ticks_in(500), 0, "a hidden capsule costs nothing");
+        assert!(clock.run(true), "the next capture starts it again");
+        assert!(ticks_in(1500) > 0);
+        clock.run(false);
+    }
+
+    const REAL_CAPSULE: &str = "SCRAWL_TEST_REAL_CAPSULE";
+
+    /// AppKit windows need the main thread, which the test runner keeps for itself. So the test
+    /// below starts this binary again, and that copy runs the check here, before the runner.
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static ON_MAIN_THREAD: extern "C" fn() = {
+        extern "C" fn check() {
+            if std::env::var_os(REAL_CAPSULE).is_some() {
+                let done = std::panic::catch_unwind(real_capsule_rests_and_wakes);
+                std::process::exit(i32::from(done.is_err()));
+            }
+        }
+        check
+    };
+
+    /// The real capsule, transparent all the way through: it goes back to hidden before a frame
+    /// with anything in it is drawn.
+    fn real_capsule_rests_and_wakes() {
+        use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
+        let pill = NativePill::open().expect("capsule");
+        let ticks_on = || pill.shared.clock.get().expect("display link").on.get();
+        let last_tick = || pill.shared.state.lock().unwrap().last_tick_now;
+        let snapshot = |pres| PillSnapshot {
+            pres,
+            clock: "0:00".into(),
+            reduced_motion: false,
+            style: PillStyle::current(),
+        };
+        let recording = Pres::Recording {
+            chips: false,
+            has_iphone: false,
+        };
+        let run = |seconds: f64| {
+            CFRunLoop::run_in_mode(
+                unsafe { kCFRunLoopDefaultMode },
+                Duration::from_secs_f64(seconds),
+                false,
+            );
+        };
+        let rests = |when: &str| {
+            let end = motion::now() + 5.0;
+            while ticks_on() && motion::now() < end {
+                run(0.05);
+            }
+            assert!(!ticks_on(), "still ticking while hidden, {when}");
+            run(0.1);
+            let before = last_tick();
+            run(0.4);
+            assert_eq!(last_tick(), before, "a tick came while hidden, {when}");
+        };
+        rests("before the first capture");
+        for capture in ["first", "second"] {
+            pill.sync(snapshot(recording.clone()));
+            assert!(ticks_on(), "the {capture} capture did not start the ticking");
+            let shown = last_tick();
+            pill.sync(snapshot(Pres::Hidden));
+            run(0.3);
+            assert!(last_tick() > shown, "no frames in the {capture} capture");
+            rests(capture);
+        }
+    }
+
+    #[test]
+    fn a_real_capsule_rests_when_hidden_and_wakes_for_every_capture() {
+        if CVDisplayLink::from_active_cg_displays().is_err() {
+            return; // no display on this machine
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(REAL_CAPSULE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn metal_pipelines_compile_and_initialize() {
