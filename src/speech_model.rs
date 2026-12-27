@@ -348,7 +348,19 @@ pub fn transcribe_pending(captures: &Path) {
 }
 
 fn transcribe_one(dir: &Path) {
-    match transcribe_again(dir) {
+    transcribe_one_with(dir, transcribe_again);
+}
+
+fn transcribe_one_with(dir: &Path, mut attempt: impl FnMut(&Path) -> Result<bool>) {
+    // Retry once on the background worker. A broken bundle must not loop forever.
+    let result = attempt(dir).or_else(|error| {
+        if !dir.join(PENDING).is_file() {
+            return Err(error);
+        }
+        crate::capture::scrawl_log(format!("transcription failed, retrying once: {error:#}"));
+        attempt(dir)
+    });
+    match result {
         Ok(done) => crate::capture::scrawl_log(format!(
             "transcribed again {}: {}",
             dir.display(),
@@ -368,10 +380,21 @@ fn transcribe_one(dir: &Path) {
 /// keyframe's words, `scrawl.json` and `summary.md`. Returns `false` (and keeps the marker)
 /// while there's still no model.
 pub fn transcribe_again(dir: &Path) -> Result<bool> {
+    let replacements = crate::handoff::transcript_replacements();
+    transcribe_again_with(dir, crate::helper::transcribe, &replacements)
+}
+
+/// `transcribe_again` with the transcriber and replacements passed in, so tests need no speech
+/// model or config file. Configured replacements apply just as in a live transcript.
+fn transcribe_again_with(
+    dir: &Path,
+    transcribe: impl FnOnce(&Path) -> Result<crate::model::TranscriptData>,
+    replacements: &[(String, String)],
+) -> Result<bool> {
     let (dir, mut bundle) = crate::handoff::load_bundle(dir)?;
     let wav = dir.join(bundle.audio.as_deref().unwrap_or("audio.wav"));
     anyhow::ensure!(wav.is_file(), "the bundle has no audio.wav any more");
-    let transcript = crate::helper::transcribe(&wav)?;
+    let mut transcript = transcribe(&wav)?;
     if transcript
         .missing
         .as_ref()
@@ -379,6 +402,7 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
+    crate::transcribe::fix_names(&mut transcript, replacements);
     let anchors: Vec<_> = bundle
         .keyframes
         .iter()
@@ -410,6 +434,126 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_transcript_errors_get_one_more_pass() {
+        let dir = std::env::temp_dir().join(crate::make_bundle_id());
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join(PENDING);
+        std::fs::write(&marker, b"").unwrap();
+        let mut attempts = 0;
+        transcribe_one_with(&dir, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("helper unavailable");
+            }
+            Ok(false) // Model still downloading, so the next ready pass should pick it up.
+        });
+        assert_eq!(attempts, 2);
+        assert!(marker.is_file());
+        attempts = 0;
+        transcribe_one_with(&dir, |_| {
+            attempts += 1;
+            anyhow::bail!("no audio")
+        });
+        assert_eq!(attempts, 2);
+        assert!(!marker.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A bundle saved before the speech model arrived gets configured transcript replacements
+    /// when transcribed again, the same as a capture transcribed at once.
+    #[test]
+    fn transcribing_again_applies_configured_replacements() {
+        let root = std::env::temp_dir().join(format!("scrawl-again-{}", crate::make_bundle_id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, _, _) = crate::generate_demo_bundle(Some(root.join("demo.scrawl"))).unwrap();
+        std::fs::write(dir.join("audio.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join(PENDING), b"").unwrap();
+        let replacements = vec![
+            ("A & B".to_owned(), "ANB".to_owned()),
+            ("A&B".to_owned(), "ANB".to_owned()),
+        ];
+        let heard = |_: &Path| -> Result<crate::model::TranscriptData> {
+            Ok(crate::model::TranscriptData {
+                source: "speech-analyzer".into(),
+                text: "The A&B tool and A & B app sent it twice.".into(),
+                segments: vec![crate::model::TranscriptSegment {
+                    t0: 0,
+                    t1: 9_000,
+                    text: "The A&B tool and A & B app sent it twice.".into(),
+                }],
+                words: vec![
+                    crate::model::WordTiming {
+                        t0: 100,
+                        t1: 300,
+                        text: "The".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 300,
+                        t1: 700,
+                        text: "A&B".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 700,
+                        t1: 900,
+                        text: "tool".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 900,
+                        t1: 1_100,
+                        text: "and".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 1_100,
+                        t1: 1_250,
+                        text: "A".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 1_250,
+                        t1: 1_350,
+                        text: "&".into(),
+                    },
+                    crate::model::WordTiming {
+                        t0: 1_350,
+                        t1: 1_500,
+                        text: "B".into(),
+                    },
+                ],
+                ..Default::default()
+            })
+        };
+
+        assert!(transcribe_again_with(&dir, heard, &replacements).unwrap());
+
+        let (_, bundle) = crate::handoff::load_bundle(&dir).unwrap();
+        assert_eq!(
+            bundle.transcript.text,
+            "The ANB tool and ANB app sent it twice."
+        );
+        assert_eq!(
+            bundle.transcript.segments[0].text,
+            "The ANB tool and ANB app sent it twice."
+        );
+        let words: Vec<&str> = bundle
+            .transcript
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect();
+        assert_eq!(words, vec!["The", "ANB", "tool", "and", "ANB"]);
+        assert_eq!(
+            (bundle.transcript.words[4].t0, bundle.transcript.words[4].t1),
+            (1_100, 1_500)
+        );
+        let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            summary.contains("ANB") && !summary.contains("A&B") && !summary.contains("A & B"),
+            "{summary}"
+        );
+        assert!(!dir.join(PENDING).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn line(status: &str) -> crate::helper::SpeechModelLine {
         crate::helper::SpeechModelLine {
