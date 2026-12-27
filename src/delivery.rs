@@ -247,16 +247,32 @@ pub fn retry_due(captures: &Path, now: u64, forward: Forward) -> Report {
     report
 }
 
+fn track_roots(roots: &mut std::collections::BTreeMap<PathBuf, u64>, current: PathBuf, now: u64) {
+    roots.insert(current, now);
+    roots.retain(|_, last| now.saturating_sub(*last) <= GIVE_UP_AFTER_MS + 30 * 60 * 1000);
+}
+
 /// Retries pending deliveries in `captures` every 15 s for as long as the process runs;
 /// `on_sent` hears about each that went through.
-pub fn spawn_retries(captures: PathBuf, forward: Forward, on_sent: fn(&Path, &Pending)) {
+pub fn spawn_retries(
+    captures: impl Fn() -> PathBuf + Send + 'static,
+    forward: Forward,
+    on_sent: fn(&Path, &Pending),
+) {
+    let initial = captures();
     let _ = std::thread::Builder::new()
         .name("scrawl-deliver".into())
         .spawn(move || {
+            // Keep checking previous locations through the delivery retry window.
+            let mut roots = std::collections::BTreeMap::from([(initial, crate::now_epoch_ms())]);
             loop {
                 std::thread::sleep(SCAN_EVERY);
-                for (dir, pending) in retry_due(&captures, crate::now_epoch_ms(), forward).sent {
-                    on_sent(&dir, &pending);
+                let now = crate::now_epoch_ms();
+                track_roots(&mut roots, captures(), now);
+                for root in roots.keys() {
+                    for (dir, pending) in retry_due(root, now, forward).sent {
+                        on_sent(&dir, &pending);
+                    }
                 }
             }
         });
@@ -378,5 +394,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(bundle.join(FAILED)).unwrap()).unwrap();
         assert_eq!(failed.attempts, 2);
         std::fs::remove_dir_all(captures).unwrap();
+    }
+
+    #[test]
+    fn tracked_roots_keep_previous_folder_through_retry_window() {
+        let old = PathBuf::from("/tmp/scrawl-old");
+        let current = PathBuf::from("/tmp/scrawl-new");
+        let mut roots = std::collections::BTreeMap::from([(old.clone(), 1_000)]);
+
+        track_roots(&mut roots, current.clone(), 2_000);
+        assert!(roots.contains_key(&old));
+        assert!(roots.contains_key(&current));
+
+        let still_within = 1_000 + GIVE_UP_AFTER_MS + 30 * 60 * 1000;
+        track_roots(&mut roots, current.clone(), still_within);
+        assert!(roots.contains_key(&old));
+        assert!(roots.contains_key(&current));
+
+        track_roots(&mut roots, current.clone(), still_within + 1);
+        assert!(!roots.contains_key(&old));
+        assert!(roots.contains_key(&current));
     }
 }

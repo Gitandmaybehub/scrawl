@@ -159,7 +159,7 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
 /// Applies user-configured whole-word, case-insensitive replacements (`transcriptReplacements`
 /// in `~/.config/scrawl/config.json`) to the transcript text, segments, and word timings so the
 /// summary, `scrawl.json`, and phrase lookups (`zoom --at`) all agree.
-fn fix_names(transcript: &mut TranscriptData, replacements: &[(String, String)]) {
+pub(crate) fn fix_names(transcript: &mut TranscriptData, replacements: &[(String, String)]) {
     if replacements.is_empty() {
         return;
     }
@@ -167,9 +167,110 @@ fn fix_names(transcript: &mut TranscriptData, replacements: &[(String, String)])
     for segment in &mut transcript.segments {
         segment.text = fix_names_in(&segment.text, replacements);
     }
+    merge_split_words(&mut transcript.words, replacements);
     for word in &mut transcript.words {
         word.text = fix_names_in(&word.text, replacements);
     }
+}
+
+/// Multi-word replacements (such as `"A & B"` -> `"ANB"` or `"foo bar"` -> `"FooBar"`) can be
+/// split across adjacent word timings by the speech engine. Merges any span of consecutive words
+/// that forms a whole-word match reaching both ends, keeping outer punctuation and the full
+/// `(t0, t1)` time range.
+fn merge_split_words(
+    words: &mut Vec<crate::model::WordTiming>,
+    replacements: &[(String, String)],
+) {
+    let multi: Vec<(&str, &str, usize)> = replacements
+        .iter()
+        .filter_map(|(heard, meant)| {
+            let count = heard.split_whitespace().count();
+            (count >= 2).then_some((heard.as_str(), meant.as_str(), count))
+        })
+        .collect();
+    if multi.is_empty() {
+        return;
+    }
+    let max_span = multi.iter().map(|(_, _, count)| *count).max().unwrap_or(0);
+
+    let mut i = 0;
+    while i + 1 < words.len() {
+        let limit = max_span.min(words.len() - i);
+        for span in (2..=limit).rev() {
+            if words[i].text.trim().is_empty() || words[i + span - 1].text.trim().is_empty() {
+                continue;
+            }
+            let (phrase, first_end, last_start) = join_word_span(&words[i..i + span]);
+            if let Some(fixed) = replace_spanning(&phrase, first_end, last_start, &multi) {
+                words[i].text = fixed;
+                words[i].t1 = words[i].t1.max(words[i + span - 1].t1);
+                words.drain(i + 1..i + span);
+                break;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn join_word_span(slice: &[crate::model::WordTiming]) -> (String, usize, usize) {
+    let mut phrase = String::new();
+    let mut first_end = 0;
+    let mut last_start = 0;
+    let last_idx = slice.len() - 1;
+    for (idx, word) in slice.iter().enumerate() {
+        if idx > 0 {
+            phrase.push(' ');
+        }
+        let part = if idx == 0 {
+            word.text.trim_end()
+        } else if idx == last_idx {
+            word.text.trim_start()
+        } else {
+            word.text.trim()
+        };
+        if idx == last_idx {
+            last_start = phrase.len();
+        }
+        phrase.push_str(part);
+        if idx == 0 {
+            first_end = phrase.len();
+        }
+    }
+    (phrase, first_end, last_start)
+}
+
+fn replace_spanning(
+    phrase: &str,
+    first_end: usize,
+    last_start: usize,
+    multi: &[(&str, &str, usize)],
+) -> Option<String> {
+    let lower = phrase.to_ascii_lowercase();
+    for &(heard, meant, _) in multi {
+        let needle = heard.to_ascii_lowercase();
+        for (at, _) in lower.match_indices(&needle) {
+            let end = at + needle.len();
+            if at >= first_end || end <= last_start {
+                continue;
+            }
+            let before_ok = phrase[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after_ok = phrase[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let fixed = format!("{}{}{}", &phrase[..at], meant, &phrase[end..]);
+            if fixed != phrase {
+                return Some(fixed);
+            }
+        }
+    }
+    None
 }
 
 fn fix_names_in(text: &str, replacements: &[(String, String)]) -> String {
@@ -358,6 +459,45 @@ mod tests {
         assert_eq!(transcript.text, "the ANB app");
         assert_eq!(transcript.segments[0].text, "the ANB app");
         assert_eq!(transcript.words[0].text, "ANB.");
+    }
+
+    #[test]
+    fn split_word_replacements_keep_full_time_and_punctuation() {
+        let replacements = vec![
+            ("A & B".to_owned(), "ANB".to_owned()),
+            ("A&B".to_owned(), "ANB".to_owned()),
+            ("foo bar".to_owned(), "FooBar".to_owned()),
+        ];
+        let make_words = |items: &[&str]| -> Vec<crate::model::WordTiming> {
+            items
+                .iter()
+                .enumerate()
+                .map(|(t, text)| crate::model::WordTiming {
+                    t0: t as u64,
+                    t1: t as u64 + 1,
+                    text: (*text).into(),
+                })
+                .collect()
+        };
+
+        // Three-part split with punctuation plus a non-matching neighbor.
+        let mut transcript = named("apple");
+        transcript.words = make_words(&["a", "&", "B,", "AA", "&", "B"]);
+        fix_names(&mut transcript, &replacements);
+        assert_eq!(transcript.words.len(), 4);
+        assert_eq!(transcript.words[0].text, "ANB,");
+        assert_eq!((transcript.words[0].t0, transcript.words[0].t1), (0, 3));
+        assert_eq!(transcript.words[1].text, "AA");
+
+        // Two-word phrase split across timings, plus outer punctuation and partial splits.
+        let mut multi = named("apple");
+        multi.words = make_words(&["open", "(foo", "bar).", "a &", "B,", "A&B", "now"]);
+        fix_names(&mut multi, &replacements);
+        let texts: Vec<&str> = multi.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["open", "(FooBar).", "ANB,", "ANB", "now"]);
+        assert_eq!((multi.words[1].t0, multi.words[1].t1), (1, 3));
+        assert_eq!((multi.words[2].t0, multi.words[2].t1), (3, 5));
+        assert_eq!((multi.words[3].t0, multi.words[3].t1), (5, 6));
     }
 
     #[test]
