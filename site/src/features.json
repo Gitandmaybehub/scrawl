@@ -435,6 +435,19 @@
       ],
       "docs": ["README.md#your-own-model-command"]
     },
+    {
+      "id": "transcript-replacements",
+      "group": "agent",
+      "name": "Transcript term replacements",
+      "says": "Applies optional whole-word, case-insensitive replacements to transcript text, segments, and word timings.",
+      "status": "main",
+      "platforms": ["mac", "windows", "linux"],
+      "added": "2026-12-27",
+      "config": [
+        { "key": "transcriptReplacements", "value": "{\"A&B\": \"ANB\"}", "does": "Optional whole-word transcript replacements (empty by default)" }
+      ],
+      "docs": ["README.md#transcription"]
+    },
 
     {
       "id": "devsite-routing",

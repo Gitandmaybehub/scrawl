@@ -10,7 +10,7 @@ Scrawl records someone's screen, voice, clicks and red ink, then packs the resul
 ## What a paste looks like
 
 ```text
-Scrawl 0:33 · Google Chrome “Book a Detail” · https://example.com/book
+Scrawl 0:33 · Google Chrome “Booking Page” · https://example.com/book
 Files: /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl
 Use contact-sheet.png first (already attached if pasted); only open a specific frames/frame-NN.png (uncropped in frames-full/) or run scrawl zoom when a detail is unreadable or moving.
 #1 0:04 (clicked “New tab”) “Command T should make a tab here.”
@@ -22,7 +22,7 @@ Use contact-sheet.png first (already attached if pasted); only open a specific f
 Or, in native video mode (for models that read `.mp4` with audio directly, such as Gemini in Antigravity):
 
 ```text
-Scrawl 0:21 · Google Chrome “Book a Detail” · https://example.com/book
+Scrawl 0:21 · Google Chrome “Booking Page” · https://example.com/book
 Video (screen, red drawings, and voice audio): /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl/agent.mp4
 Watch and listen to agent.mp4 directly before acting; only inspect frames/ if a tiny detail needs zooming. Files: /Users/me/Library/Application Support/scrawl/captures/scrawl-1792432139176.scrawl
 ```
