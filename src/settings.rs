@@ -1044,6 +1044,9 @@ pub struct Panel {
     requested: BTreeSet<Permission>,
     grants: Option<Grants>,
     captures_size: Option<u64>,
+    /// Launch at login, as last read (`Event::Login`). Asking makes macOS read and check the
+    /// whole app from disk, so drawing never asks.
+    login: Option<LoginItem>,
     /// The connected microphones, once listed (`mic::Watch` keeps them fresh).
     inputs: Option<crate::mic::Inputs>,
 }
@@ -1056,6 +1059,10 @@ impl Panel {
 
     pub fn set_grants(&mut self, grants: Grants) {
         self.grants = Some(grants);
+    }
+
+    pub fn set_login(&mut self, login: LoginItem) {
+        self.login = Some(login);
     }
 
     pub fn set_captures_size(&mut self, bytes: u64) {
@@ -1190,7 +1197,9 @@ impl Panel {
                 if let Err(error) = host.set_login_item(*on) {
                     crate::capture::scrawl_log(format!("Launch at login: {error:#}"));
                 }
-                if *on && login_item() == LoginItem::NeedsApproval {
+                let login = login_item();
+                self.set_login(login);
+                if *on && login == LoginItem::NeedsApproval {
                     return Effect::OpenLoginItems;
                 }
             }
@@ -1312,7 +1321,7 @@ impl Panel {
             .ok()
             .map(|program| program.name());
         let policy = crate::retention::Policy::load_from(&host.config_path());
-        let login = login_item();
+        let login = self.login.unwrap_or(LoginItem::Unavailable);
         // Windows asks for no screen or accessibility grant, and has no cabled iPhone.
         let order: &[Permission] = if cfg!(target_os = "windows") {
             &[Permission::Microphone]
@@ -1476,7 +1485,8 @@ pub enum Event {
     Grants(Grants),
     CapturesSize(u64),
     Microphones(crate::mic::Inputs),
-    /// Something outside the window may have changed (Hex, the login item): redraw.
+    Login(LoginItem),
+    /// Something outside the window may have changed (Hex, the speech model): redraw.
     Tick,
     Exited,
 }
@@ -1489,6 +1499,35 @@ enum Transport {
         stdin: Option<std::process::ChildStdin>,
     },
     InProcess(Option<flume::Sender<serde_json::Value>>),
+}
+
+/// What the window's poller reads on one of its once a second passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reads {
+    /// Hex and the size of the captures.
+    slow: bool,
+    login: bool,
+    grants: bool,
+}
+
+/// Reading the grants starts a helper process, and asking for the login item makes macOS read
+/// the whole app from disk. So the grants are read every second only while the window is in
+/// front, and the login item when it comes to the front (back from System Settings).
+fn reads(pass: u32, front: bool, was_front: bool) -> Reads {
+    let slow = pass.is_multiple_of(30);
+    let came_back = front && !was_front;
+    Reads {
+        slow,
+        login: slow || came_back,
+        grants: front || pass.is_multiple_of(10),
+    }
+}
+
+fn in_front(pid: i32) -> bool {
+    let front = crate::capture::frontmost_external_pid;
+    #[cfg(target_os = "macos")]
+    let front = || objc2::rc::autoreleasepool(|_| front());
+    front() == Some(pid)
 }
 
 /// The open Settings window.
@@ -1518,21 +1557,33 @@ impl Session {
             Self::spawn_helper(pane, std::sync::Arc::clone(&events))?
         };
 
+        // The helper draws the window on macOS. In process there is no other app to ask about.
+        let window = match &transport {
+            Transport::Helper { child, .. } => Some(child.id() as i32),
+            Transport::InProcess(_) => None,
+        };
         let polling = std::sync::Arc::new(AtomicBool::new(true));
         let alive = std::sync::Arc::clone(&polling);
         let poll = std::sync::Arc::clone(&events);
         std::thread::spawn(move || {
             let mut n = 0_u32;
+            let mut was_front = true;
             while alive.load(Ordering::Acquire) {
-                // Hex and the size on open (`hex::watch` keeps Hex fresh) and every 30 s; the
-                // grants and the login item every second.
-                if n % 30 == 0 {
+                let front = window.is_none_or(in_front);
+                // Hex on open and every 30 s too (`hex::watch` keeps it fresh).
+                let read = reads(n, front, was_front);
+                was_front = front;
+                if read.login {
+                    poll(Event::Login(login_item()));
+                }
+                if read.slow {
                     crate::hex::refresh_in_background();
                     let size =
                         crate::retention::captures_size(&crate::handoff::default_captures_dir());
                     poll(Event::CapturesSize(size));
                 }
-                if let Some(grants) = crate::onboarding::read_grants()
+                if read.grants
+                    && let Some(grants) = crate::onboarding::read_grants()
                     && alive.load(Ordering::Acquire)
                 {
                     poll(Event::Grants(grants));
@@ -1549,6 +1600,7 @@ impl Session {
             crate::mic::Watch::start(move || list(Event::Microphones(crate::mic::inputs())));
 
         let mut panel = Panel::default();
+        panel.set_login(login_item());
         if let Some(grants) = grants {
             panel.set_grants(grants);
         }
@@ -1624,6 +1676,10 @@ impl Session {
             }
             Event::Microphones(inputs) => {
                 self.panel.set_inputs(inputs);
+                Effect::None
+            }
+            Event::Login(login) => {
+                self.panel.set_login(login);
                 Effect::None
             }
             Event::Tick => Effect::None,
@@ -1794,6 +1850,38 @@ mod tests {
         fn command_line(&self) -> crate::command_line::Places {
             self.cli.clone()
         }
+    }
+
+    #[test]
+    fn a_window_left_open_behind_others_reads_little() {
+        let mut was_front = true;
+        let (mut logins, mut grants) = (0, 0);
+        for pass in 0..180 {
+            let read = reads(pass, false, was_front);
+            was_front = false;
+            logins += u32::from(read.login);
+            grants += u32::from(read.grants);
+        }
+        assert_eq!((logins, grants), (6, 18), "in three minutes");
+    }
+
+    #[test]
+    fn a_window_in_front_shows_a_new_grant_within_a_second() {
+        assert!((0..60).all(|pass| reads(pass, true, true).grants));
+        let back = reads(7, true, false);
+        assert!(back.login && back.grants);
+        assert!(!reads(8, true, true).login);
+    }
+
+    #[test]
+    fn drawing_shows_the_login_item_it_was_told() {
+        let dir = TempDir::new("login");
+        let host = fake(&dir);
+        let mut panel = Panel::default();
+        panel.set_login(LoginItem::On);
+        assert!(panel.view(&host).login.on);
+        panel.set_login(LoginItem::NeedsApproval);
+        assert!(panel.view(&host).login.needs_approval);
     }
 
     struct TempDir(PathBuf);
