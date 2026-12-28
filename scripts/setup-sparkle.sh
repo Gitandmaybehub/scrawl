@@ -30,7 +30,7 @@ for cache in "$root/target/sparkle-$version" "$HOME/code/open-source/voice-contr
 done
 
 mkdir -p "$parent"
-curl --fail --location --retry 3 --continue-at - --output "$archive.partial" "$url"
+curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 --continue-at - --output "$archive.partial" "$url"
 if ! printf '%s  %s\n' "$sha256" "$archive.partial" | shasum -a 256 -c - >&2; then
   rm -f "$archive.partial"
   exit 1
