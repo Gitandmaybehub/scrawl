@@ -115,7 +115,11 @@ SPARKLE_VER="${APP_BUNDLE}/Contents/Frameworks/Sparkle.framework/Versions/B"
 ln -s /Applications "${DIST_DIR}/staging/Applications"
 rm -f "${DIST_DIR}/${DMG_NAME}" "${DIST_DIR}/${LATEST_DMG}" "${DIST_DIR}/${ZIP_NAME}"
 hdiutil create -quiet -fs APFS -format ULFO -volname Scrawl -srcfolder "${DIST_DIR}/staging" "${DIST_DIR}/${DMG_NAME}"
-codesign --force --timestamp --sign "${IDENTITY}" "${DIST_DIR}/${DMG_NAME}"
+if [[ "${IDENTITY}" == "-" ]]; then
+  codesign --force --sign "-" "${DIST_DIR}/${DMG_NAME}"
+else
+  codesign --force --timestamp --sign "${IDENTITY}" "${DIST_DIR}/${DMG_NAME}"
+fi
 
 # Notarize the DMG (it carries the app), then staple the tickets to both so Gatekeeper accepts
 # them offline. Uses the App Store Connect API key for the same team.

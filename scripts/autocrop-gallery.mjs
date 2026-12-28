@@ -12,8 +12,20 @@ import { pathToFileURL } from 'node:url';
 
 const args = process.argv.slice(2);
 const scoresAt = args.indexOf('--scores');
-const scores = scoresAt >= 0 ? JSON.parse(readFileSync(args.splice(scoresAt, 2)[1], 'utf8')) : [];
+let scores = [];
+if (scoresAt >= 0) {
+  const scoresPath = args.splice(scoresAt, 2)[1];
+  if (!scoresPath) {
+    console.error('Usage: autocrop-gallery.mjs <out-dir> <bundle-or-dir> ... [--scores scores.json]');
+    process.exit(1);
+  }
+  scores = JSON.parse(readFileSync(scoresPath, 'utf8'));
+}
 const [outArg, ...inputs] = args;
+if (!outArg || inputs.length === 0) {
+  console.error('Usage: autocrop-gallery.mjs <out-dir> <bundle-or-dir> ... [--scores scores.json]');
+  process.exit(1);
+}
 const OUT = resolve(outArg);
 mkdirSync(OUT, { recursive: true });
 
@@ -22,6 +34,10 @@ const bundles = inputs.flatMap((p) => {
   if (existsSync(join(p, 'scrawl.json'))) return [p];
   return readdirSync(p).map((n) => join(p, n)).filter((d) => existsSync(join(d, 'scrawl.json'))).sort();
 });
+if (bundles.length === 0) {
+  console.error('No scrawl bundles found in input paths.');
+  process.exit(1);
+}
 
 async function loadPlaywright() {
   try { return await import('playwright'); } catch {}
@@ -31,7 +47,7 @@ async function loadPlaywright() {
 }
 
 const url = (p) => pathToFileURL(p).href;
-const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 const CSS = `
 body { margin: 0; background: #101114; color: #e8e8ec; font: 13px/1.45 -apple-system, sans-serif; }
 .sc { padding: 22px 26px; width: 1640px; }
@@ -57,7 +73,7 @@ function section(dir) {
   const fullDir = b.autocrop?.fullFrames || 'frames';
   const pct = (v, d) => `${(v / d) * 100}%`;
   const box = (cls, [x, y, w, h]) => `<div class="box ${cls}" style="left:${pct(x, W)};top:${pct(y, H)};width:${pct(w, W)};height:${pct(h, H)}"></div>`;
-  const rows = b.keyframes.map((kf, i) => {
+  const rows = (b.keyframes || []).map((kf, i) => {
     const file = basename(kf.file);
     const c = crops[i];
     const span = truth?.spans.find((s) => s.t0 <= kf.t && kf.t < s.t1) || truth?.spans.at(-1);
@@ -72,7 +88,7 @@ function section(dir) {
   const sheets = existsSync(join(dir, 'contact-sheet-full.png'))
     ? `<div class="sheets"><div><div>contact-sheet.png (cropped)</div><img src="${url(join(dir, 'contact-sheet.png'))}"></div><div><div>contact-sheet-full.png</div><img src="${url(join(dir, 'contact-sheet-full.png'))}"></div></div>`
     : `<div class="sheets"><div><div>contact-sheet.png (not cropped)</div><img src="${url(join(dir, 'contact-sheet.png'))}"></div></div>`;
-  return { name, html: `<div class="sc" id="${name}"><h2>${esc(name)}</h2><div class="desc">${esc(truth?.description || b.note || '')}${b.autocrop ? ` · cropped to ${esc(b.autocrop.label)}` : ''}</div>
+  return { name, html: `<div class="sc" id="${esc(name)}"><h2>${esc(name)}</h2><div class="desc">${esc(truth?.description || b.note || '')}${b.autocrop ? ` · cropped to ${esc(b.autocrop.label)}` : ''}</div>
     ${sc ? `<div class="score">score ${sc.score.toFixed(3)} · coverage ${Math.round(sc.covered * 100)}% · stability ${sc.stability.toFixed(2)}</div>` : ''}${rows}${sheets}</div>` };
 }
 
@@ -83,6 +99,7 @@ writeFileSync(join(OUT, 'index.html'), page(sections.map((s) => s.html).join('')
 // Overview: one cropped keyframe per scenario next to its full frame with the box.
 const tiles = bundles.map((dir) => {
   const b = JSON.parse(readFileSync(join(dir, 'scrawl.json'), 'utf8'));
+  if (!Array.isArray(b.keyframes) || b.keyframes.length === 0) return '';
   const truth = existsSync(join(dir, 'truth.json')) ? JSON.parse(readFileSync(join(dir, 'truth.json'), 'utf8')) : null;
   const i = Math.min(1, b.keyframes.length - 1), kf = b.keyframes[i], c = b.autocrop?.crops[i];
   const [W, H] = [b.target.frame.width, b.target.frame.height];
@@ -100,16 +117,20 @@ writeFileSync(join(OUT, 'overview.html'), `<!doctype html><html><head><meta char
 
 const { chromium } = await loadPlaywright();
 const browser = await chromium.launch();
-const pg = await browser.newPage({ viewport: { width: 1700, height: 1000 } });
-await pg.goto(url(join(OUT, 'index.html')));
-await pg.waitForLoadState('load');
-for (const s of sections) {
-  await pg.locator(`#${s.name}`).screenshot({ path: join(OUT, `${s.name}.jpg`), type: 'jpeg', quality: 88 });
-  console.log(join(OUT, `${s.name}.jpg`));
+try {
+  const pg = await browser.newPage({ viewport: { width: 1700, height: 1000 } });
+  await pg.goto(url(join(OUT, 'index.html')));
+  await pg.waitForLoadState('load');
+  for (const s of sections) {
+    const escapedId = await pg.evaluate((id) => CSS.escape(id), s.name);
+    await pg.locator(`#${escapedId}`).screenshot({ path: join(OUT, `${s.name}.jpg`), type: 'jpeg', quality: 88 });
+    console.log(join(OUT, `${s.name}.jpg`));
+  }
+  await pg.setViewportSize({ width: 2150, height: 1000 });
+  await pg.goto(url(join(OUT, 'overview.html')));
+  await pg.waitForLoadState('load');
+  await pg.screenshot({ path: join(OUT, 'overview.jpg'), type: 'jpeg', quality: 88, fullPage: true });
+  console.log(join(OUT, 'overview.jpg'));
+} finally {
+  await browser.close();
 }
-await pg.setViewportSize({ width: 2150, height: 1000 });
-await pg.goto(url(join(OUT, 'overview.html')));
-await pg.waitForLoadState('load');
-await pg.screenshot({ path: join(OUT, 'overview.jpg'), type: 'jpeg', quality: 88, fullPage: true });
-console.log(join(OUT, 'overview.jpg'));
-await browser.close();
